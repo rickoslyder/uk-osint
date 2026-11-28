@@ -57,3 +57,8 @@ data/
 # OS
 .DS_Store
 Thumbs.db
+
+# Formal verification build and trace artifacts
+formal/lean/.lake/
+formal/tla/*_TTrace_*
+states/

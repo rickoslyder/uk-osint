@@ -4,9 +4,13 @@ import re
 from datetime import date, datetime
 from typing import Optional
 
-# Standard UK postcode pattern (including GIR 0AA and standard outward/inward formats).
+# Official UK Gov (BS 7666) postcode pattern covering GIR 0AA and all standard formats.
 _UK_POSTCODE_RE = re.compile(
-    r"^(?:GIR\s?0AA|(?:[A-PR-UWYZ][A-HK-Y]?\d[A-HJKSTUW\d]?|[A-PR-UWYZ]\d[A-HJKPS-UW])\s?\d[ABD-HJLNP-UW-Z]{2})$"
+    r"^(?:GIR\s?0AA|"
+    r"(?:[A-PR-UWYZ][0-9][0-9]?|"
+    r"[A-PR-UWYZ][A-HK-Y][0-9][0-9]?|"
+    r"[A-PR-UWYZ][0-9][A-HJKPSTUW]|"
+    r"[A-PR-UWYZ][A-HK-Y][0-9][ABEHMNPRVWXY])\s?[0-9][ABD-HJLNP-UW-Z]{2})$"
 )
 
 # UK vehicle registration number formats (current, prefix, suffix, dateless, NI).

@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "hardening/**"]
+  pull_request:
+
+jobs:
+  python-and-ratchets:
+    name: Python Tests, Lint, Types & Architecture Ratchets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package and dev tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" mypy
+
+      - name: Ruff lint
+        run: ruff check src/ tests/ scripts/
+
+      - name: Mypy static type check
+        run: mypy --ignore-missing-imports src/
+
+      - name: Architecture ratchets (DAG, typing, TLA Models sync, Lean drift)
+        run: python3 scripts/check-architecture-ratchets.py
+
+      - name: Pytest suite
+        run: PYTHONPATH=src pytest -v
+
+  js-reducer-tests:
+    name: Frontend Pure State Reducer Tests (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax check and Node test runner
+        run: |
+          node --check src/uk_osint_nexus/web/static/js/state.js
+          node --check src/uk_osint_nexus/web/static/js/app.js
+          node --test tests/js/state.test.mjs
+
+  tla-model-checking:
+    name: TLA+ Formal Verification (TLC)
+    runs-on: ubuntu-latest
+    env:
+      TLA_VERSION: "1.8.0"
+      TLA_SHA256: "df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache tla2tools.jar
+        id: cache-tla
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tla
+          key: tla2tools-${{ env.TLA_VERSION }}-${{ env.TLA_SHA256 }}
+
+      - name: Download and verify SHA256-pinned tla2tools.jar
+        run: |
+          mkdir -p ~/.cache/tla
+          JAR=~/.cache/tla/tla2tools.jar
+          if [ ! -f "$JAR" ]; then
+            curl -fsSL -o "$JAR" \
+              "https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar"
+          fi
+          echo "${TLA_SHA256}  $JAR" | sha256sum -c -
+
+      - name: Verify Fixed specs PASS and Buggy specs FAIL in TLC
+        run: |
+          JAR=~/.cache/tla/tla2tools.jar
+          for spec in formal/tla/*.tla; do
+            stem=$(basename "$spec" .tla)
+            echo "=== Checking ${stem}_Fixed.cfg (must PASS) ==="
+            java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -workers auto -noGenerateSpecTE \
+              -metadir "/tmp/tlc-${stem}-fixed" \
+              -config "formal/tla/${stem}_Fixed.cfg" "$spec"
+            for buggy in formal/tla/${stem}_Buggy*.cfg; do
+              echo "=== Checking $(basename "$buggy") (must FAIL) ==="
+              if java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -workers auto -noGenerateSpecTE \
+                -metadir "/tmp/tlc-$(basename "$buggy" .cfg)" \
+                -config "$buggy" "$spec"; then
+                echo "ERROR: Expected buggy config $(basename "$buggy") to fail TLC!" >&2
+                exit 1
+              fi
+            done
+          done
+
+  lean-formal-proofs:
+    name: Lean 4 Machine-Checked Proofs (decide)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache elan / Lean toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            formal/lean/.lake
+          key: lean4-${{ runner.os }}-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.lean') }}
+
+      - name: Install elan and pinned Lean 4 toolchain
+        run: |
+          if ! command -v lake >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain "$(cat formal/lean/lean-toolchain)"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Verify zero drift and build Lean 4 proofs
+        run: |
+          python3 scripts/export_lean_tables.py --check
+          cd formal/lean && lake build
