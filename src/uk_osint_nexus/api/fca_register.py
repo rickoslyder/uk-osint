@@ -3,27 +3,16 @@
 API Documentation: https://register.fca.org.uk/s/resources
 Rate Limit: 50 requests per 10 seconds
 Authentication: API key via X-Auth-Key header + email via X-Auth-Email
-
-FREE endpoints used:
-- /Firm/{FRN} - Get firm details
-- /Firm/{FRN}/Individuals - Get individuals at a firm
-- /Firm/{FRN}/Permissions - Get regulated activities
-- /Firm/{FRN}/DisciplinaryHistory - Get disciplinary actions
-- Common search for firms, individuals, funds
-
-Coverage:
-- All FCA authorised/registered firms
-- Approved persons and their functions
-- Regulated activities and permissions
-- Disciplinary history and sanctions
 """
 
 from datetime import date
-from typing import Optional
+from typing import Any, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .base import BaseAPIClient
+from ..primitives.parsing import parse_date
+from ..primitives.resilience import ErrorCode
+from .base import APIError, BaseAPIClient
 
 
 class FCAIndividual(BaseModel):
@@ -35,8 +24,8 @@ class FCAIndividual(BaseModel):
     status: Optional[str] = None
     firm_reference_number: Optional[str] = None
     firm_name: Optional[str] = None
-    functions: list[str] = []
-    raw_data: Optional[dict] = None
+    functions: list[str] = Field(default_factory=list)
+    raw_data: Optional[dict[str, Any]] = None
 
 
 class FCAFirm(BaseModel):
@@ -45,32 +34,21 @@ class FCAFirm(BaseModel):
     source: str = "fca_register"
     firm_reference_number: str
     firm_name: str
-    status: Optional[str] = None  # 'Authorised', 'Registered', 'No Longer Authorised'
+    status: Optional[str] = None
     status_effective_date: Optional[date] = None
-
-    # Contact details
     address: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[str] = None
     website: Optional[str] = None
-
-    # Business details
     firm_type: Optional[str] = None
-    business_types: list[str] = []
-    permissions: list[str] = []
-
-    # Related entities
-    individuals: list[FCAIndividual] = []
-    appointed_representatives: list[str] = []
-
-    # Disciplinary
+    business_types: list[str] = Field(default_factory=list)
+    permissions: list[str] = Field(default_factory=list)
+    individuals: list[FCAIndividual] = Field(default_factory=list)
+    appointed_representatives: list[str] = Field(default_factory=list)
     has_disciplinary_history: bool = False
-    disciplinary_actions: list[dict] = []
-
-    # Linked company (for correlation with Companies House)
+    disciplinary_actions: list[dict[str, Any]] = Field(default_factory=list)
     company_number: Optional[str] = None
-
-    raw_data: Optional[dict] = None
+    raw_data: Optional[dict[str, Any]] = None
 
 
 class FCARegisterClient(BaseAPIClient):
@@ -78,53 +56,58 @@ class FCARegisterClient(BaseAPIClient):
 
     BASE_URL = "https://register.fca.org.uk/services/V0.1"
 
-    def __init__(self, api_key: Optional[str] = None, email: Optional[str] = None):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        email: Optional[str] = None,
+        **kwargs: Any,
+    ):
+        self.email = email
         super().__init__(
             base_url=self.BASE_URL,
             api_key=api_key,
-            rate_limit=5.0,  # 50 requests per 10 seconds = 5/sec
+            rate_limit=kwargs.pop("rate_limit", 5.0),
+            **kwargs,
         )
-        self.email = email
 
     @property
     def source_name(self) -> str:
         return "fca_register"
 
-    def _get_headers(self) -> dict:
-        """Override to use FCA-specific authentication headers."""
-        headers = {"Accept": "application/json"}
+    def _get_headers(self) -> dict[str, str]:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "UK-OSINT-Nexus/0.1.0",
+        }
         if self.api_key:
             headers["X-Auth-Key"] = self.api_key
         if self.email:
             headers["X-Auth-Email"] = self.email
         return headers
 
-    def _parse_date(self, date_str: Optional[str]) -> Optional[date]:
-        """Parse date string to date object."""
-        if not date_str:
-            return None
-        try:
-            if "T" in date_str:
-                date_str = date_str.split("T")[0]
-            return date.fromisoformat(date_str)
-        except ValueError:
-            return None
-
-    def _parse_firm(self, data: dict) -> FCAFirm:
+    def _parse_firm(self, data: dict[str, Any]) -> FCAFirm:
         """Parse firm data from API response."""
-        # Build address from components
-        address_parts = []
-        for key in ["Address Line 1", "Address Line 2", "Address Line 3", "Address Line 4", "Town", "Postcode"]:
-            if data.get(key):
-                address_parts.append(data[key])
+        address_parts = [
+            str(data[key])
+            for key in (
+                "Address Line 1",
+                "Address Line 2",
+                "Address Line 3",
+                "Address Line 4",
+                "Town",
+                "Postcode",
+            )
+            if data.get(key)
+        ]
         address = ", ".join(address_parts) if address_parts else data.get("Address")
-
         return FCAFirm(
             source=self.source_name,
-            firm_reference_number=str(data.get("FRN") or data.get("Firm Reference Number", "")),
-            firm_name=data.get("Organisation Name") or data.get("Firm Name", ""),
+            firm_reference_number=str(
+                data.get("FRN") or data.get("Firm Reference Number") or ""
+            ),
+            firm_name=str(data.get("Organisation Name") or data.get("Firm Name") or ""),
             status=data.get("Status"),
-            status_effective_date=self._parse_date(data.get("Status Effective Date")),
+            status_effective_date=parse_date(data.get("Status Effective Date")),
             address=address,
             phone=data.get("Phone"),
             email=data.get("Email Address"),
@@ -134,171 +117,140 @@ class FCARegisterClient(BaseAPIClient):
             raw_data=data,
         )
 
-    def _parse_individual(self, data: dict) -> FCAIndividual:
+    def _parse_individual(self, data: dict[str, Any]) -> FCAIndividual:
         """Parse individual data from API response."""
+        frn = data.get("FRN")
         return FCAIndividual(
             source=self.source_name,
-            individual_reference_number=str(data.get("IRN") or data.get("Individual Reference Number", "")),
-            name=data.get("Name") or data.get("Full Name", ""),
+            individual_reference_number=str(
+                data.get("IRN") or data.get("Individual Reference Number") or ""
+            ),
+            name=str(data.get("Name") or data.get("Full Name") or ""),
             status=data.get("Status"),
-            firm_reference_number=str(data.get("FRN", "")),
+            firm_reference_number=str(frn) if frn is not None else "",
             firm_name=data.get("Firm Name"),
             raw_data=data,
         )
 
-    async def search(self, query: str, **kwargs) -> list[FCAFirm]:
+    @staticmethod
+    def _extract_data_list(payload: Any) -> list[Any]:
+        if isinstance(payload, list):
+            return payload
+        if isinstance(payload, dict):
+            nested = payload.get("Data")
+            if isinstance(nested, list):
+                return nested
+        return []
+
+    async def search(self, query: str, **kwargs: Any) -> list[FCAFirm]:
         """Search for firms by name."""
         return await self.search_firms(query, **kwargs)
 
-    async def search_firms(self, query: str) -> list[FCAFirm]:
-        """Search for firms by name.
-
-        Args:
-            query: Firm name to search for
-
-        Returns:
-            List of FCAFirm objects
-        """
+    async def search_firms(
+        self,
+        query: str,
+        limit: Optional[int] = None,
+    ) -> list[FCAFirm]:
+        """Search for firms by name."""
         try:
-            data = await self.get(f"/Search?q={query}&type=firm")
+            data = await self.get("/Search", params={"q": query, "type": "firm"})
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            firms = []
-            results = data if isinstance(data, list) else data.get("Data", [])
-            for item in results:
-                firms.append(self._parse_firm(item))
+        firms = [
+            self._parse_firm(item)
+            for item in self._extract_data_list(data)
+            if isinstance(item, dict)
+        ]
+        return firms[:limit] if limit is not None else firms
 
-            return firms
-
-        except Exception as e:
-            import sys
-            error_msg = str(e)[:100]
-            print(f"[FCA Register] API error: {error_msg}...", file=sys.stderr)
-            return []
-
-    async def search_individuals(self, query: str) -> list[FCAIndividual]:
-        """Search for individuals by name.
-
-        Args:
-            query: Individual name to search for
-
-        Returns:
-            List of FCAIndividual objects
-        """
+    async def search_individuals(
+        self,
+        query: str,
+        limit: Optional[int] = None,
+    ) -> list[FCAIndividual]:
+        """Search for individuals by name."""
         try:
-            data = await self.get(f"/Search?q={query}&type=individual")
+            data = await self.get("/Search", params={"q": query, "type": "individual"})
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            individuals = []
-            results = data if isinstance(data, list) else data.get("Data", [])
-            for item in results:
-                individuals.append(self._parse_individual(item))
-
-            return individuals
-
-        except Exception as e:
-            import sys
-            error_msg = str(e)[:100]
-            print(f"[FCA Register] API error: {error_msg}...", file=sys.stderr)
-            return []
+        individuals = [
+            self._parse_individual(item)
+            for item in self._extract_data_list(data)
+            if isinstance(item, dict)
+        ]
+        return individuals[:limit] if limit is not None else individuals
 
     async def get_firm(self, frn: str) -> Optional[FCAFirm]:
-        """Get detailed firm information by FRN.
-
-        Args:
-            frn: Firm Reference Number
-
-        Returns:
-            FCAFirm details or None if not found
-        """
+        """Get detailed firm information by FRN (None on 404)."""
         try:
             data = await self.get(f"/Firm/{frn}")
-
-            if not data:
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
                 return None
+            raise
 
-            # Handle nested response
-            if "Data" in data:
-                data = data["Data"][0] if isinstance(data["Data"], list) else data["Data"]
-
-            return self._parse_firm(data)
-
-        except Exception:
+        if not data:
             return None
+        if isinstance(data, dict) and "Data" in data:
+            nested = data["Data"]
+            data = nested[0] if isinstance(nested, list) and nested else nested
+        return self._parse_firm(data) if isinstance(data, dict) else None
 
     async def get_firm_individuals(self, frn: str) -> list[FCAIndividual]:
-        """Get individuals at a firm.
-
-        Args:
-            frn: Firm Reference Number
-
-        Returns:
-            List of FCAIndividual objects
-        """
+        """Get individuals at a firm."""
         try:
             data = await self.get(f"/Firm/{frn}/Individuals")
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            individuals = []
-            results = data if isinstance(data, list) else data.get("Data", [])
-            for item in results:
+        individuals: list[FCAIndividual] = []
+        for item in self._extract_data_list(data):
+            if isinstance(item, dict):
                 ind = self._parse_individual(item)
                 ind.firm_reference_number = frn
                 individuals.append(ind)
-
-            return individuals
-
-        except Exception:
-            return []
+        return individuals
 
     async def get_firm_permissions(self, frn: str) -> list[str]:
-        """Get regulated permissions for a firm.
-
-        Args:
-            frn: Firm Reference Number
-
-        Returns:
-            List of permission strings
-        """
+        """Get regulated permissions for a firm."""
         try:
             data = await self.get(f"/Firm/{frn}/Permissions")
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            permissions = []
-            results = data if isinstance(data, list) else data.get("Data", [])
-            for item in results:
-                if isinstance(item, dict):
-                    perm = item.get("Permission") or item.get("Regulated Activity")
-                    if perm:
-                        permissions.append(perm)
-                elif isinstance(item, str):
-                    permissions.append(item)
+        permissions: list[str] = []
+        for item in self._extract_data_list(data):
+            if isinstance(item, dict):
+                perm = item.get("Permission") or item.get("Regulated Activity")
+                if perm:
+                    permissions.append(str(perm))
+            elif isinstance(item, str):
+                permissions.append(item)
+        return permissions
 
-            return permissions
-
-        except Exception:
-            return []
-
-    async def get_firm_disciplinary_history(self, frn: str) -> list[dict]:
-        """Get disciplinary history for a firm.
-
-        Args:
-            frn: Firm Reference Number
-
-        Returns:
-            List of disciplinary action records
-        """
+    async def get_firm_disciplinary_history(self, frn: str) -> list[dict[str, Any]]:
+        """Get disciplinary history for a firm."""
         try:
             data = await self.get(f"/Firm/{frn}/DisciplinaryHistory")
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            if isinstance(data, list):
-                return data
-            return data.get("Data", [])
-
-        except Exception:
-            return []
+        return [item for item in self._extract_data_list(data) if isinstance(item, dict)]
 
     async def get_firm_full(self, frn: str) -> Optional[FCAFirm]:
-        """Get complete firm information including individuals and permissions.
-
-        Convenience method that fetches all related data.
-        """
+        """Get complete firm information including individuals and permissions."""
         firm = await self.get_firm(frn)
         if firm:
             firm.individuals = await self.get_firm_individuals(frn)
@@ -306,28 +258,20 @@ class FCARegisterClient(BaseAPIClient):
             disciplinary = await self.get_firm_disciplinary_history(frn)
             firm.disciplinary_actions = disciplinary
             firm.has_disciplinary_history = len(disciplinary) > 0
-
         return firm
 
     async def get_individual(self, irn: str) -> Optional[FCAIndividual]:
-        """Get individual details by IRN.
-
-        Args:
-            irn: Individual Reference Number
-
-        Returns:
-            FCAIndividual or None
-        """
+        """Get individual details by IRN (None on 404)."""
         try:
             data = await self.get(f"/Individuals/{irn}")
-
-            if not data:
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
                 return None
+            raise
 
-            if "Data" in data:
-                data = data["Data"][0] if isinstance(data["Data"], list) else data["Data"]
-
-            return self._parse_individual(data)
-
-        except Exception:
+        if not data:
             return None
+        if isinstance(data, dict) and "Data" in data:
+            nested = data["Data"]
+            data = nested[0] if isinstance(nested, list) and nested else nested
+        return self._parse_individual(data) if isinstance(data, dict) else None

@@ -1,27 +1,18 @@
 """Charity Commission API client.
 
 API Documentation: https://api-portal.charitycommission.gov.uk/
-Rate Limit: Not strictly defined, be reasonable
 Authentication: API key via Ocp-Apim-Subscription-Key header
-
-FREE endpoints used:
-- GetCharitiesByName - Search charities by name
-- GetCharitiesByKeyword - Search charities by keyword
-- GetCharityByRegisteredCharityNumber - Get charity details
-- GetCharityTrustees - Get charity trustees (valuable for correlation)
-
-Coverage:
-- 170,000+ registered charities in England and Wales
-- Charity finances, activities, trustees
-- Registration and removal dates
 """
 
 from datetime import date
-from typing import Optional
+from typing import Any, Optional
+from urllib.parse import quote
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .base import BaseAPIClient
+from ..primitives.parsing import parse_date, parse_float, parse_int
+from ..primitives.resilience import ErrorCode
+from .base import APIError, BaseAPIClient
 
 
 class Trustee(BaseModel):
@@ -34,7 +25,7 @@ class Trustee(BaseModel):
     trustee_id: Optional[str] = None
     is_chair: bool = False
     appointment_date: Optional[date] = None
-    raw_data: Optional[dict] = None
+    raw_data: Optional[dict[str, Any]] = None
 
 
 class Charity(BaseModel):
@@ -43,32 +34,21 @@ class Charity(BaseModel):
     source: str = "charity_commission"
     charity_number: int
     charity_name: str
-    charity_status: Optional[str] = None  # 'Registered', 'Removed'
+    charity_status: Optional[str] = None
     date_of_registration: Optional[date] = None
     date_of_removal: Optional[date] = None
-
-    # Contact details
     address: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[str] = None
     website: Optional[str] = None
-
-    # Activities
     activities: Optional[str] = None
     classification: Optional[list[str]] = None
-
-    # Financial
     income: Optional[float] = None
     spending: Optional[float] = None
     financial_year_end: Optional[date] = None
-
-    # People
-    trustees: list[Trustee] = []
-
-    # Linked companies (for correlation)
+    trustees: list[Trustee] = Field(default_factory=list)
     linked_company_number: Optional[str] = None
-
-    raw_data: Optional[dict] = None
+    raw_data: Optional[dict[str, Any]] = None
 
 
 class CharityCommissionClient(BaseAPIClient):
@@ -76,202 +56,162 @@ class CharityCommissionClient(BaseAPIClient):
 
     BASE_URL = "https://api.charitycommission.gov.uk/register/api"
 
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, **kwargs: Any):
         super().__init__(
             base_url=self.BASE_URL,
             api_key=api_key,
-            rate_limit=2.0,  # Conservative rate limit
+            rate_limit=kwargs.pop("rate_limit", 2.0),
+            **kwargs,
         )
 
     @property
     def source_name(self) -> str:
         return "charity_commission"
 
-    def _get_headers(self) -> dict:
-        """Override to use Ocp-Apim-Subscription-Key header."""
-        headers = {"Accept": "application/json"}
+    def _get_headers(self) -> dict[str, str]:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "UK-OSINT-Nexus/0.1.0",
+        }
         if self.api_key:
             headers["Ocp-Apim-Subscription-Key"] = self.api_key
         return headers
 
-    def _parse_date(self, date_str: Optional[str]) -> Optional[date]:
-        """Parse date string to date object."""
-        if not date_str:
-            return None
-        try:
-            # Handle various date formats
-            if "T" in date_str:
-                date_str = date_str.split("T")[0]
-            return date.fromisoformat(date_str)
-        except ValueError:
-            return None
-
-    def _parse_charity(self, data: dict) -> Charity:
+    def _parse_charity(self, data: dict[str, Any]) -> Charity:
         """Parse charity data from API response."""
-        # Extract address components
-        address_parts = []
-        for key in ["line1", "line2", "line3", "line4", "line5", "postcode"]:
-            if data.get(key):
-                address_parts.append(data[key])
-        address = ", ".join(address_parts) if address_parts else None
-
+        address_parts = [
+            str(data[key])
+            for key in ("line1", "line2", "line3", "line4", "line5", "postcode")
+            if data.get(key)
+        ]
+        raw_num = data.get("reg_charity_number") or data.get("registered_charity_number", 0)
         return Charity(
             source=self.source_name,
-            charity_number=data.get("reg_charity_number") or data.get("registered_charity_number", 0),
-            charity_name=data.get("charity_name", ""),
+            charity_number=parse_int(raw_num, 0) or 0,
+            charity_name=str(data.get("charity_name") or ""),
             charity_status=data.get("reg_status") or data.get("charity_registration_status"),
-            date_of_registration=self._parse_date(data.get("date_of_registration")),
-            date_of_removal=self._parse_date(data.get("date_of_removal")),
-            address=address,
+            date_of_registration=parse_date(data.get("date_of_registration")),
+            date_of_removal=parse_date(data.get("date_of_removal")),
+            address=", ".join(address_parts) if address_parts else None,
             phone=data.get("phone"),
             email=data.get("email"),
             website=data.get("web"),
             activities=data.get("activities"),
-            income=data.get("latest_income"),
-            spending=data.get("latest_expenditure"),
+            income=parse_float(data.get("latest_income")),
+            spending=parse_float(data.get("latest_expenditure")),
             linked_company_number=data.get("cio_company_number"),
             raw_data=data,
         )
 
-    def _parse_trustee(self, data: dict, charity_number: int, charity_name: str = None) -> Trustee:
+    def _parse_trustee(
+        self,
+        data: dict[str, Any],
+        charity_number: int,
+        charity_name: Optional[str] = None,
+    ) -> Trustee:
         """Parse trustee data from API response."""
+        raw_id = data.get("trustee_id")
         return Trustee(
             source=self.source_name,
             charity_number=charity_number,
             charity_name=charity_name,
-            trustee_name=data.get("trustee_name", ""),
-            trustee_id=data.get("trustee_id"),
-            is_chair=data.get("trustee_is_chair", False),
+            trustee_name=str(data.get("trustee_name") or ""),
+            trustee_id=str(raw_id) if raw_id is not None else None,
+            is_chair=bool(data.get("trustee_is_chair", False)),
             raw_data=data,
         )
 
-    async def search(self, query: str, **kwargs) -> list[Charity]:
+    async def search(self, query: str, **kwargs: Any) -> list[Charity]:
         """Search for charities by name or keyword."""
         return await self.search_charities(query, **kwargs)
 
     async def search_charities(
         self,
         query: str,
-        search_type: str = "name",  # 'name' or 'keyword'
+        search_type: str = "name",
         page: int = 0,
         page_size: int = 20,
+        limit: Optional[int] = None,
     ) -> list[Charity]:
-        """Search for charities by name or keyword.
+        """Search for charities by name or keyword."""
+        effective_size = limit if limit is not None else page_size
+        encoded_query = quote(query.strip(), safe="")
+        mode = "Keyword" if search_type == "keyword" else "Name"
+        endpoint = f"/allcharitydetailsV2/{mode}/{encoded_query}/{page}/{effective_size}"
 
-        Args:
-            query: Search term
-            search_type: 'name' for exact name search, 'keyword' for broader search
-            page: Page number (0-indexed)
-            page_size: Results per page
-
-        Returns:
-            List of Charity objects
-        """
         try:
-            if search_type == "keyword":
-                endpoint = f"/allcharitydetailsV2/Keyword/{query}/{page}/{page_size}"
-            else:
-                endpoint = f"/allcharitydetailsV2/Name/{query}/{page}/{page_size}"
-
             data = await self.get(endpoint)
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            charities = []
-            # Handle both list and single result responses
-            if isinstance(data, list):
-                for item in data:
-                    charities.append(self._parse_charity(item))
-            elif isinstance(data, dict):
-                if "charities" in data:
-                    for item in data["charities"]:
-                        charities.append(self._parse_charity(item))
-                else:
-                    charities.append(self._parse_charity(data))
+        charities: list[Charity] = []
+        if isinstance(data, list):
+            charities = [self._parse_charity(item) for item in data if isinstance(item, dict)]
+        elif isinstance(data, dict) and data:
+            nested = data.get("charities")
+            if isinstance(nested, list):
+                charities = [self._parse_charity(item) for item in nested if isinstance(item, dict)]
+            else:
+                charities = [self._parse_charity(data)]
 
-            return charities
-
-        except Exception as e:
-            import sys
-            error_msg = str(e)[:100]
-            print(f"[Charity Commission] API error: {error_msg}...", file=sys.stderr)
-            return []
+        return charities[:effective_size]
 
     async def get_charity(self, charity_number: int) -> Optional[Charity]:
-        """Get detailed charity information by registration number.
-
-        Args:
-            charity_number: The charity registration number
-
-        Returns:
-            Charity details or None if not found
-        """
+        """Get detailed charity information by registration number (None on 404)."""
         try:
-            data = await self.get(f"/allcharitydetailsV2/RegisteredCharityNumber/{charity_number}/0")
-
-            if not data:
+            data = await self.get(
+                f"/allcharitydetailsV2/RegisteredCharityNumber/{charity_number}/0"
+            )
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
                 return None
+            raise
 
-            # Handle list or single response
-            if isinstance(data, list) and data:
-                data = data[0]
-
-            return self._parse_charity(data)
-
-        except Exception:
+        if not data:
             return None
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if isinstance(data, dict):
+            return self._parse_charity(data)
+        return None
 
     async def get_trustees(self, charity_number: int) -> list[Trustee]:
-        """Get trustees for a charity.
-
-        Args:
-            charity_number: The charity registration number
-
-        Returns:
-            List of Trustee objects
-        """
+        """Get trustees for a charity (empty list on 404)."""
         try:
             data = await self.get(f"/TrusteeByCharityRegNo/{charity_number}")
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            trustees = []
-            if isinstance(data, list):
-                for item in data:
-                    trustees.append(self._parse_trustee(item, charity_number))
-            elif isinstance(data, dict) and "trustees" in data:
-                for item in data["trustees"]:
-                    trustees.append(self._parse_trustee(item, charity_number))
+        items: list[Any] = []
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict) and isinstance(data.get("trustees"), list):
+            items = data["trustees"]
 
-            return trustees
-
-        except Exception:
-            return []
+        return [
+            self._parse_trustee(item, charity_number)
+            for item in items
+            if isinstance(item, dict)
+        ]
 
     async def get_charity_with_trustees(self, charity_number: int) -> Optional[Charity]:
-        """Get charity details including trustees.
-
-        Convenience method that fetches both in parallel.
-        """
+        """Get charity details including trustees."""
         charity = await self.get_charity(charity_number)
         if charity:
             charity.trustees = await self.get_trustees(charity_number)
         return charity
 
     async def search_by_trustee_name(self, name: str) -> list[Charity]:
-        """Search for charities by trustee name.
-
-        This is useful for finding all charities a person is involved with.
-        Note: This may require iterating through results client-side.
-        """
-        # The API doesn't have a direct trustee search, so we search by keyword
-        # and then filter by trustee name
+        """Search for charities by trustee name."""
         charities = await self.search_charities(name, search_type="keyword")
-
-        # For each charity, check trustees
-        matched = []
+        matched: list[Charity] = []
         for charity in charities:
             trustees = await self.get_trustees(charity.charity_number)
-            for trustee in trustees:
-                if name.lower() in trustee.trustee_name.lower():
-                    charity.trustees = trustees
-                    matched.append(charity)
-                    break
-
+            if any(name.lower() in trustee.trustee_name.lower() for trustee in trustees):
+                charity.trustees = trustees
+                matched.append(charity)
         return matched

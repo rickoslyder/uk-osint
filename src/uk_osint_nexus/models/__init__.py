@@ -1,25 +1,25 @@
 """Data models for UK OSINT Nexus."""
 
 from .entities import (
-    Person,
-    Company,
-    Officer,
-    Vehicle,
-    LegalCase,
-    Contract,
     Address,
-    SearchResult,
+    Company,
+    Contract,
     EntityType,
+    LegalCase,
+    Officer,
+    Person,
+    SearchResult,
+    Vehicle,
 )
 
 __all__ = [
-    "Person",
-    "Company",
-    "Officer",
-    "Vehicle",
-    "LegalCase",
-    "Contract",
     "Address",
-    "SearchResult",
+    "Company",
+    "Contract",
     "EntityType",
+    "LegalCase",
+    "Officer",
+    "Person",
+    "SearchResult",
+    "Vehicle",
 ]

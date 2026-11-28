@@ -1,16 +1,15 @@
-"""Export search results to various formats."""
+"""Export search results and entity profiles to JSON, CSV, Markdown, and safe HTML."""
 
 import csv
 import json
-from datetime import date, datetime
 from enum import Enum
+from html import escape as html_escape
 from io import StringIO
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
-from ..core.correlator import EntityLink, EntityProfile
+from ..core.correlator import EntityProfile
 from ..core.search import UnifiedSearchResult
-from ..models.entities import Company, Contract, LegalCase, Officer, Vehicle
 
 
 class ExportFormat(str, Enum):
@@ -22,23 +21,29 @@ class ExportFormat(str, Enum):
     HTML = "html"
 
 
+def _esc(value: object) -> str:
+    """HTML-escape any value safely."""
+    if value is None:
+        return ""
+    return html_escape(str(value), quote=True)
+
+
+def _safe_http_url(url: Optional[str]) -> Optional[str]:
+    """Allow only http(s) URLs in exported HTML hyperlinks."""
+    if not url:
+        return None
+    stripped = url.strip()
+    if stripped.startswith(("https://", "http://")):
+        return stripped
+    return None
+
+
+def _dump_models(items: list[Any]) -> list[dict[str, Any]]:
+    return [item.model_dump(mode="json") for item in items]
+
+
 class Exporter:
-    """Export OSINT data to various formats."""
-
-    def __init__(self):
-        pass
-
-    def _serialize_value(self, value: Any) -> Any:
-        """Serialize a value for export."""
-        if isinstance(value, (date, datetime)):
-            return value.isoformat()
-        if hasattr(value, "model_dump"):
-            return value.model_dump()
-        if isinstance(value, list):
-            return [self._serialize_value(v) for v in value]
-        if isinstance(value, dict):
-            return {k: self._serialize_value(v) for k, v in value.items()}
-        return value
+    """Export OSINT data to JSON, CSV, Markdown, and HTML."""
 
     def export_search_result(
         self,
@@ -46,16 +51,7 @@ class Exporter:
         format: ExportFormat = ExportFormat.JSON,
         output_path: Optional[Path] = None,
     ) -> str:
-        """Export a unified search result.
-
-        Args:
-            result: The search result to export
-            format: Export format
-            output_path: Optional path to save the file
-
-        Returns:
-            Formatted string output
-        """
+        """Export a unified search result."""
         if format == ExportFormat.JSON:
             output = self._to_json(result)
         elif format == ExportFormat.CSV:
@@ -78,16 +74,7 @@ class Exporter:
         format: ExportFormat = ExportFormat.JSON,
         output_path: Optional[Path] = None,
     ) -> str:
-        """Export an entity profile.
-
-        Args:
-            profile: The entity profile to export
-            format: Export format
-            output_path: Optional path to save the file
-
-        Returns:
-            Formatted string output
-        """
+        """Export an entity profile."""
         if format == ExportFormat.JSON:
             output = self._profile_to_json(profile)
         elif format == ExportFormat.MARKDOWN:
@@ -103,120 +90,278 @@ class Exporter:
         return output
 
     def _to_json(self, result: UnifiedSearchResult) -> str:
-        """Convert search result to JSON."""
+        """Convert search result (all 18 entity collections) to JSON."""
         data = {
             "query": result.query,
+            "query_kind": result.query_kind.value,
+            "search_status": result.search_status.value,
             "timestamp": result.timestamp.isoformat(),
             "total_results": result.total_results,
-            "companies": [self._serialize_value(c.model_dump()) for c in result.companies],
-            "officers": [self._serialize_value(o.model_dump()) for o in result.officers],
-            "vehicles": [self._serialize_value(v.model_dump()) for v in result.vehicles],
-            "legal_cases": [self._serialize_value(l.model_dump()) for l in result.legal_cases],
-            "contracts": [self._serialize_value(c.model_dump()) for c in result.contracts],
+            "companies": _dump_models(result.companies),
+            "officers": _dump_models(result.officers),
+            "vehicles": _dump_models(result.vehicles),
+            "legal_cases": _dump_models(result.legal_cases),
+            "contracts": _dump_models(result.contracts),
+            "charities": _dump_models(result.charities),
+            "fca_firms": _dump_models(result.fca_firms),
+            "fca_individuals": _dump_models(result.fca_individuals),
+            "donations": _dump_models(result.donations),
+            "crimes": _dump_models(result.crimes),
+            "insolvency_records": _dump_models(result.insolvency_records),
+            "disqualified_directors": _dump_models(result.disqualified_directors),
+            "psc_records": _dump_models(result.psc_records),
+            "property_transactions": _dump_models(result.property_transactions),
+            "sanctioned_entities": _dump_models(result.sanctioned_entities),
+            "food_establishments": _dump_models(result.food_establishments),
+            "gazette_notices": _dump_models(result.gazette_notices),
+            "cqc_locations": _dump_models(result.cqc_locations),
+            "source_outcomes": [o.to_dict() for o in result.source_outcomes],
             "errors": result.errors,
         }
         return json.dumps(data, indent=2, default=str)
 
     def _to_csv(self, result: UnifiedSearchResult) -> str:
-        """Convert search result to CSV (flattened)."""
+        """Convert all populated search result sections to flattened CSV."""
         output = StringIO()
+        writer = csv.writer(output)
 
-        # Companies
-        if result.companies:
-            output.write("=== COMPANIES ===\n")
-            writer = csv.writer(output)
-            writer.writerow([
-                "company_number", "company_name", "status", "type",
-                "date_of_creation", "sic_codes", "address"
-            ])
-            for c in result.companies:
-                writer.writerow([
-                    c.company_number,
-                    c.company_name,
-                    c.company_status,
-                    c.company_type,
-                    c.date_of_creation,
-                    ";".join(c.sic_codes),
-                    str(c.registered_office_address) if c.registered_office_address else "",
-                ])
+        def write_section(title: str, headers: list[str], rows: list[list[Any]]) -> None:
+            if not rows:
+                return
+            output.write(f"=== {title} ===\n")
+            writer.writerow(headers)
+            writer.writerows(rows)
             output.write("\n")
 
-        # Officers
-        if result.officers:
-            output.write("=== OFFICERS ===\n")
-            writer = csv.writer(output)
-            writer.writerow([
-                "name", "role", "company_name", "company_number",
-                "appointed_on", "resigned_on", "nationality"
-            ])
-            for o in result.officers:
-                writer.writerow([
-                    o.name,
-                    o.role,
-                    o.company_name,
-                    o.company_number,
-                    o.appointed_on,
-                    o.resigned_on,
-                    o.nationality,
-                ])
-            output.write("\n")
-
-        # Vehicles
-        if result.vehicles:
-            output.write("=== VEHICLES ===\n")
-            writer = csv.writer(output)
-            writer.writerow([
-                "registration", "make", "model", "colour",
-                "fuel_type", "year", "mot_status", "mot_expiry"
-            ])
-            for v in result.vehicles:
-                writer.writerow([
-                    v.registration_number,
-                    v.make,
-                    v.model,
-                    v.colour,
-                    v.fuel_type,
-                    v.year_of_manufacture,
-                    v.mot_status,
-                    v.mot_expiry_date,
-                ])
-            output.write("\n")
-
-        # Legal Cases
-        if result.legal_cases:
-            output.write("=== LEGAL CASES ===\n")
-            writer = csv.writer(output)
-            writer.writerow([
-                "citation", "case_name", "court", "date", "url"
-            ])
-            for l in result.legal_cases:
-                writer.writerow([
-                    l.neutral_citation,
-                    l.case_name,
-                    l.court,
-                    l.date_judgment,
-                    l.full_text_url,
-                ])
-            output.write("\n")
-
-        # Contracts
-        if result.contracts:
-            output.write("=== CONTRACTS ===\n")
-            writer = csv.writer(output)
-            writer.writerow([
-                "notice_id", "title", "buyer", "supplier",
-                "value", "status", "published_date"
-            ])
-            for c in result.contracts:
-                writer.writerow([
-                    c.notice_id,
-                    c.title,
-                    c.buyer_name,
-                    c.supplier_name,
-                    c.awarded_value or c.value_high,
-                    c.status,
-                    c.published_date,
-                ])
+        write_section(
+            "COMPANIES",
+            [
+                "company_number",
+                "company_name",
+                "status",
+                "type",
+                "date_of_creation",
+                "sic_codes",
+                "address",
+            ],
+            [
+                [
+                    comp.company_number,
+                    comp.company_name,
+                    comp.company_status,
+                    comp.company_type,
+                    comp.date_of_creation,
+                    ";".join(comp.sic_codes),
+                    str(comp.registered_office_address) if comp.registered_office_address else "",
+                ]
+                for comp in result.companies
+            ],
+        )
+        write_section(
+            "OFFICERS",
+            [
+                "name",
+                "role",
+                "company_name",
+                "company_number",
+                "appointed_on",
+                "resigned_on",
+                "nationality",
+            ],
+            [
+                [
+                    off.name,
+                    off.role,
+                    off.company_name,
+                    off.company_number,
+                    off.appointed_on,
+                    off.resigned_on,
+                    off.nationality,
+                ]
+                for off in result.officers
+            ],
+        )
+        write_section(
+            "VEHICLES",
+            [
+                "registration",
+                "make",
+                "model",
+                "colour",
+                "fuel_type",
+                "year",
+                "mot_status",
+                "mot_expiry",
+            ],
+            [
+                [
+                    veh.registration_number,
+                    veh.make,
+                    getattr(veh, "model", None),
+                    veh.colour,
+                    veh.fuel_type,
+                    veh.year_of_manufacture,
+                    veh.mot_status,
+                    veh.mot_expiry_date,
+                ]
+                for veh in result.vehicles
+            ],
+        )
+        write_section(
+            "LEGAL CASES",
+            ["citation", "case_name", "court", "date", "url"],
+            [
+                [
+                    case.neutral_citation,
+                    case.case_name,
+                    case.court,
+                    case.date_judgment,
+                    case.full_text_url,
+                ]
+                for case in result.legal_cases
+            ],
+        )
+        write_section(
+            "CONTRACTS",
+            ["notice_id", "title", "buyer", "supplier", "value", "status", "published_date"],
+            [
+                [
+                    contract.notice_id,
+                    contract.title,
+                    contract.buyer_name,
+                    contract.supplier_name,
+                    contract.awarded_value or contract.value_high,
+                    contract.status,
+                    contract.published_date,
+                ]
+                for contract in result.contracts
+            ],
+        )
+        write_section(
+            "CHARITIES",
+            ["charity_number", "charity_name", "status", "date_of_registration", "income"],
+            [
+                [
+                    ch.charity_number,
+                    ch.charity_name,
+                    ch.charity_status,
+                    ch.date_of_registration,
+                    ch.income,
+                ]
+                for ch in result.charities
+            ],
+        )
+        write_section(
+            "FCA FIRMS",
+            ["frn", "firm_name", "status", "firm_type", "company_number"],
+            [
+                [f.firm_reference_number, f.firm_name, f.status, f.firm_type, f.company_number]
+                for f in result.fca_firms
+            ],
+        )
+        write_section(
+            "FCA INDIVIDUALS",
+            ["irn", "name", "status", "firm_name"],
+            [
+                [ind.individual_reference_number, ind.name, ind.status, ind.firm_name]
+                for ind in result.fca_individuals
+            ],
+        )
+        write_section(
+            "DONATIONS",
+            ["donor_name", "recipient_name", "amount", "donation_type", "accepted_date"],
+            [
+                [d.donor_name, d.recipient_name, d.amount, d.donation_type, d.accepted_date]
+                for d in result.donations
+            ],
+        )
+        write_section(
+            "CRIMES",
+            ["category", "street_name", "month", "outcome_status"],
+            [[cr.category, cr.street_name, cr.month, cr.outcome_status] for cr in result.crimes],
+        )
+        write_section(
+            "INSOLVENCY RECORDS",
+            ["surname", "forenames", "case_type", "status", "start_date"],
+            [
+                [r.surname, r.forenames, r.case_type, r.status, r.start_date]
+                for r in result.insolvency_records
+            ],
+        )
+        write_section(
+            "DISQUALIFIED DIRECTORS",
+            ["name", "disqualified_from", "disqualified_until", "reason", "companies"],
+            [
+                [
+                    d.name,
+                    d.disqualified_from,
+                    d.disqualified_until,
+                    d.reason,
+                    ";".join(d.company_names),
+                ]
+                for d in result.disqualified_directors
+            ],
+        )
+        write_section(
+            "PSC RECORDS",
+            ["company_number", "name", "kind", "notified_on", "natures_of_control"],
+            [
+                [
+                    p.company_number,
+                    p.name,
+                    p.kind,
+                    p.notified_on,
+                    ";".join(p.natures_of_control),
+                ]
+                for p in result.psc_records
+            ],
+        )
+        write_section(
+            "PROPERTY TRANSACTIONS",
+            ["full_address", "price", "property_type_name", "tenure_name", "transaction_date"],
+            [
+                [
+                    tx.full_address,
+                    tx.price,
+                    tx.property_type_name,
+                    tx.tenure_name,
+                    tx.transaction_date,
+                ]
+                for tx in result.property_transactions
+            ],
+        )
+        write_section(
+            "SANCTIONED ENTITIES",
+            ["name", "entity_type", "regime", "nationality", "aliases"],
+            [
+                [s.name, s.entity_type, s.regime, s.nationality, ";".join(s.aliases)]
+                for s in result.sanctioned_entities
+            ],
+        )
+        write_section(
+            "FOOD ESTABLISHMENTS",
+            ["business_name", "rating_value", "postcode", "rating_date"],
+            [
+                [e.business_name, e.rating_value, e.postcode, e.rating_date]
+                for e in result.food_establishments
+            ],
+        )
+        write_section(
+            "GAZETTE NOTICES",
+            ["title", "notice_type", "publication_date", "notice_url"],
+            [
+                [g.title, g.notice_type, g.publication_date, g.notice_url]
+                for g in result.gazette_notices
+            ],
+        )
+        write_section(
+            "CQC LOCATIONS",
+            ["name", "provider_name", "overall_rating", "postcode", "report_date"],
+            [
+                [loc.name, loc.provider_name, loc.overall_rating, loc.postcode, loc.report_date]
+                for loc in result.cqc_locations
+            ],
+        )
 
         return output.getvalue()
 
@@ -224,97 +369,234 @@ class Exporter:
         """Convert search result to Markdown."""
         lines = [
             f"# OSINT Search Report: {result.query}",
-            f"",
+            "",
             f"**Generated:** {result.timestamp.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+            f"**Status:** {result.search_status.value}",
             f"**Total Results:** {result.total_results}",
-            f"",
+            "",
         ]
 
-        # Companies
-        if result.companies:
-            lines.extend([
-                "## Companies",
-                "",
-                "| Number | Name | Status | Type | Created |",
-                "|--------|------|--------|------|---------|",
-            ])
-            for c in result.companies:
-                lines.append(
-                    f"| {c.company_number} | {c.company_name} | {c.company_status or '-'} | "
-                    f"{c.company_type or '-'} | {c.date_of_creation or '-'} |"
-                )
+        def add_table(heading: str, headers: list[str], rows: list[list[str]]) -> None:
+            if not rows:
+                return
+            lines.append(f"## {heading}")
+            lines.append("")
+            lines.append("| " + " | ".join(headers) + " |")
+            lines.append("|" + "|".join("-" * (len(h) + 2) for h in headers) + "|")
+            for row in rows:
+                safe_cells = [cell.replace("|", "\\|").replace("\n", " ") for cell in row]
+                lines.append("| " + " | ".join(safe_cells) + " |")
             lines.append("")
 
-        # Officers
-        if result.officers:
-            lines.extend([
-                "## Officers/Directors",
-                "",
-                "| Name | Role | Company | Appointed | Status |",
-                "|------|------|---------|-----------|--------|",
-            ])
-            for o in result.officers:
-                status = "Active" if o.is_active else "Resigned"
-                lines.append(
-                    f"| {o.name} | {o.role} | {o.company_name or '-'} | "
-                    f"{o.appointed_on or '-'} | {status} |"
-                )
-            lines.append("")
+        add_table(
+            "Companies",
+            ["Number", "Name", "Status", "Type", "Created"],
+            [
+                [
+                    comp.company_number,
+                    comp.company_name,
+                    comp.company_status or "-",
+                    comp.company_type or "-",
+                    str(comp.date_of_creation or "-"),
+                ]
+                for comp in result.companies
+            ],
+        )
+        add_table(
+            "Officers/Directors",
+            ["Name", "Role", "Company", "Appointed", "Status"],
+            [
+                [
+                    off.name,
+                    off.role,
+                    off.company_name or "-",
+                    str(off.appointed_on or "-"),
+                    "Active" if off.is_active else "Resigned",
+                ]
+                for off in result.officers
+            ],
+        )
+        add_table(
+            "Vehicles",
+            ["Registration", "Make", "Model", "Colour", "MOT Status", "MOT Expiry"],
+            [
+                [
+                    veh.registration_number,
+                    veh.make or "-",
+                    getattr(veh, "model", None) or "-",
+                    veh.colour or "-",
+                    veh.mot_status or "-",
+                    str(veh.mot_expiry_date or "-"),
+                ]
+                for veh in result.vehicles
+            ],
+        )
+        add_table(
+            "Legal Cases",
+            ["Citation", "Case Name", "Court", "Date"],
+            [
+                [
+                    case.neutral_citation or "-",
+                    (case.case_name[:50] + "...") if len(case.case_name) > 50 else case.case_name,
+                    case.court or "-",
+                    str(case.date_judgment or "-"),
+                ]
+                for case in result.legal_cases
+            ],
+        )
+        add_table(
+            "Government Contracts",
+            ["Title", "Buyer", "Supplier", "Value", "Status"],
+            [
+                [
+                    (contract.title[:40] + "...") if len(contract.title) > 40 else contract.title,
+                    contract.buyer_name or "-",
+                    contract.supplier_name or "-",
+                    f"£{contract.awarded_value:,.0f}" if contract.awarded_value else "-",
+                    contract.status or "-",
+                ]
+                for contract in result.contracts
+            ],
+        )
+        add_table(
+            "Charities",
+            ["Number", "Name", "Status", "Registered"],
+            [
+                [
+                    str(ch.charity_number),
+                    ch.charity_name,
+                    ch.charity_status or "-",
+                    str(ch.date_of_registration or "-"),
+                ]
+                for ch in result.charities
+            ],
+        )
+        add_table(
+            "FCA Firms",
+            ["FRN", "Name", "Status", "Type"],
+            [
+                [f.firm_reference_number, f.firm_name, f.status or "-", f.firm_type or "-"]
+                for f in result.fca_firms
+            ],
+        )
+        add_table(
+            "FCA Individuals",
+            ["IRN", "Name", "Status", "Firm"],
+            [
+                [
+                    ind.individual_reference_number,
+                    ind.name,
+                    ind.status or "-",
+                    ind.firm_name or "-",
+                ]
+                for ind in result.fca_individuals
+            ],
+        )
+        add_table(
+            "Political Donations",
+            ["Donor", "Recipient", "Amount", "Date"],
+            [
+                [
+                    d.donor_name,
+                    d.recipient_name,
+                    f"£{d.amount:,.0f}",
+                    str(d.accepted_date or d.received_date or "-"),
+                ]
+                for d in result.donations
+            ],
+        )
+        add_table(
+            "Insolvency Records",
+            ["Name", "Type", "Status", "Start Date"],
+            [
+                [
+                    f"{r.forenames or ''} {r.surname}".strip(),
+                    r.case_type,
+                    r.status or "-",
+                    str(r.start_date or "-"),
+                ]
+                for r in result.insolvency_records
+            ],
+        )
+        add_table(
+            "Disqualified Directors",
+            ["Name", "From", "Until", "Reason"],
+            [
+                [
+                    d.name,
+                    str(d.disqualified_from or "-"),
+                    str(d.disqualified_until or "-"),
+                    d.reason or "-",
+                ]
+                for d in result.disqualified_directors
+            ],
+        )
+        add_table(
+            "Sanctioned Entities",
+            ["Name", "Type", "Regime", "Nationality"],
+            [
+                [s.name, s.entity_type, s.regime or "-", s.nationality or "-"]
+                for s in result.sanctioned_entities
+            ],
+        )
+        add_table(
+            "Gazette Notices",
+            ["Title", "Type", "Published"],
+            [
+                [g.title, g.notice_type or "-", str(g.publication_date or "-")]
+                for g in result.gazette_notices
+            ],
+        )
+        add_table(
+            "Property Transactions",
+            ["Address", "Price", "Type", "Date"],
+            [
+                [
+                    tx.full_address or "-",
+                    f"£{tx.price:,}",
+                    tx.property_type_name or "-",
+                    str(tx.transaction_date or "-"),
+                ]
+                for tx in result.property_transactions
+            ],
+        )
+        add_table(
+            "Food Establishments",
+            ["Name", "Rating", "Postcode", "Inspected"],
+            [
+                [
+                    e.business_name,
+                    e.rating_value or "-",
+                    e.postcode or "-",
+                    str(e.rating_date or "-"),
+                ]
+                for e in result.food_establishments
+            ],
+        )
+        add_table(
+            "CQC Locations",
+            ["Name", "Provider", "Rating", "Postcode"],
+            [
+                [
+                    loc.name,
+                    loc.provider_name or "-",
+                    loc.overall_rating or "-",
+                    loc.postcode or "-",
+                ]
+                for loc in result.cqc_locations
+            ],
+        )
+        add_table(
+            "Crimes",
+            ["Category", "Street", "Month", "Outcome"],
+            [
+                [cr.category, cr.street_name or "-", cr.month, cr.outcome_status or "-"]
+                for cr in result.crimes
+            ],
+        )
 
-        # Vehicles
-        if result.vehicles:
-            lines.extend([
-                "## Vehicles",
-                "",
-                "| Registration | Make | Model | Colour | MOT Status | MOT Expiry |",
-                "|--------------|------|-------|--------|------------|------------|",
-            ])
-            for v in result.vehicles:
-                lines.append(
-                    f"| {v.registration_number} | {v.make or '-'} | {v.model or '-'} | "
-                    f"{v.colour or '-'} | {v.mot_status or '-'} | {v.mot_expiry_date or '-'} |"
-                )
-            lines.append("")
-
-        # Legal Cases
-        if result.legal_cases:
-            lines.extend([
-                "## Legal Cases",
-                "",
-                "| Citation | Case Name | Court | Date |",
-                "|----------|-----------|-------|------|",
-            ])
-            for l in result.legal_cases:
-                name = l.case_name[:50] + "..." if len(l.case_name) > 50 else l.case_name
-                lines.append(
-                    f"| {l.neutral_citation or '-'} | {name} | "
-                    f"{l.court or '-'} | {l.date_judgment or '-'} |"
-                )
-            lines.append("")
-
-        # Contracts
-        if result.contracts:
-            lines.extend([
-                "## Government Contracts",
-                "",
-                "| Title | Buyer | Supplier | Value | Status |",
-                "|-------|-------|----------|-------|--------|",
-            ])
-            for c in result.contracts:
-                title = c.title[:40] + "..." if len(c.title) > 40 else c.title
-                value = f"£{c.awarded_value:,.0f}" if c.awarded_value else "-"
-                lines.append(
-                    f"| {title} | {c.buyer_name or '-'} | {c.supplier_name or '-'} | "
-                    f"{value} | {c.status or '-'} |"
-                )
-            lines.append("")
-
-        # Errors
         if result.errors:
-            lines.extend([
-                "## Errors",
-                "",
-            ])
+            lines.extend(["## Errors", ""])
             for source, error in result.errors.items():
                 lines.append(f"- **{source}**: {error}")
             lines.append("")
@@ -322,15 +604,19 @@ class Exporter:
         return "\n".join(lines)
 
     def _to_html(self, result: UnifiedSearchResult) -> str:
-        """Convert search result to HTML report."""
-        html = f"""<!DOCTYPE html>
+        """Convert search result to XSS-safe HTML report."""
+        parts: list[str] = [
+            f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>OSINT Report: {result.query}</title>
+    <title>OSINT Report: {_esc(result.query)}</title>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }}
-        .container {{ max-width: 1200px; margin: 0 auto; background: white; padding: 30px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
+        .container {{
+            max-width: 1200px; margin: 0 auto; background: white;
+            padding: 30px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }}
         h1 {{ color: #1a365d; border-bottom: 3px solid #3182ce; padding-bottom: 10px; }}
         h2 {{ color: #2d3748; margin-top: 30px; }}
         table {{ width: 100%; border-collapse: collapse; margin: 15px 0; }}
@@ -340,7 +626,10 @@ class Exporter:
         .meta {{ color: #718096; margin-bottom: 20px; }}
         .status-active {{ color: #38a169; font-weight: bold; }}
         .status-inactive {{ color: #e53e3e; }}
-        .error {{ background: #fff5f5; border-left: 4px solid #e53e3e; padding: 10px; margin: 10px 0; }}
+        .error {{
+            background: #fff5f5; border-left: 4px solid #e53e3e;
+            padding: 10px; margin: 10px 0;
+        }}
         .summary {{ background: #ebf8ff; padding: 15px; border-radius: 5px; margin-bottom: 20px; }}
     </style>
 </head>
@@ -348,130 +637,177 @@ class Exporter:
     <div class="container">
         <h1>OSINT Search Report</h1>
         <div class="meta">
-            <strong>Query:</strong> {result.query}<br>
+            <strong>Query:</strong> {_esc(result.query)}<br>
+            <strong>Status:</strong> {_esc(result.search_status.value)}<br>
             <strong>Generated:</strong> {result.timestamp.strftime('%Y-%m-%d %H:%M:%S UTC')}
         </div>
         <div class="summary">
             <strong>Total Results:</strong> {result.total_results}
-        </div>
-"""
+        </div>"""
+        ]
 
-        # Companies
-        if result.companies:
-            html += """
-        <h2>Companies</h2>
-        <table>
-            <tr><th>Number</th><th>Name</th><th>Status</th><th>Type</th><th>Created</th></tr>
-"""
-            for c in result.companies:
-                status_class = "status-active" if c.is_active else "status-inactive"
-                html += f"""
-            <tr>
-                <td>{c.company_number}</td>
-                <td>{c.company_name}</td>
-                <td class="{status_class}">{c.company_status or '-'}</td>
-                <td>{c.company_type or '-'}</td>
-                <td>{c.date_of_creation or '-'}</td>
-            </tr>
-"""
-            html += "        </table>\n"
+        def add_html_table(heading: str, headers: list[str], rows: list[list[str]]) -> None:
+            if not rows:
+                return
+            header_html = "".join(f"<th>{_esc(h)}</th>" for h in headers)
+            row_html = "".join("<tr>" + "".join(cells) + "</tr>" for cells in rows)
+            parts.append(
+                f"\n        <h2>{_esc(heading)}</h2>\n"
+                f"        <table>\n            <tr>{header_html}</tr>\n"
+                f"            {row_html}\n        </table>\n"
+            )
 
-        # Officers
-        if result.officers:
-            html += """
-        <h2>Officers/Directors</h2>
-        <table>
-            <tr><th>Name</th><th>Role</th><th>Company</th><th>Appointed</th><th>Status</th></tr>
-"""
-            for o in result.officers:
-                status = "Active" if o.is_active else "Resigned"
-                status_class = "status-active" if o.is_active else "status-inactive"
-                html += f"""
-            <tr>
-                <td>{o.name}</td>
-                <td>{o.role}</td>
-                <td>{o.company_name or '-'}</td>
-                <td>{o.appointed_on or '-'}</td>
-                <td class="{status_class}">{status}</td>
-            </tr>
-"""
-            html += "        </table>\n"
+        add_html_table(
+            "Companies",
+            ["Number", "Name", "Status", "Type", "Created"],
+            [
+                [
+                    f"<td>{_esc(comp.company_number)}</td>",
+                    f"<td>{_esc(comp.company_name)}</td>",
+                    f'<td class="{"status-active" if comp.is_active else "status-inactive"}">'
+                    f"{_esc(comp.company_status or '-')}</td>",
+                    f"<td>{_esc(comp.company_type or '-')}</td>",
+                    f"<td>{_esc(comp.date_of_creation or '-')}</td>",
+                ]
+                for comp in result.companies
+            ],
+        )
+        add_html_table(
+            "Officers/Directors",
+            ["Name", "Role", "Company", "Appointed", "Status"],
+            [
+                [
+                    f"<td>{_esc(off.name)}</td>",
+                    f"<td>{_esc(off.role)}</td>",
+                    f"<td>{_esc(off.company_name or '-')}</td>",
+                    f"<td>{_esc(off.appointed_on or '-')}</td>",
+                    f'<td class="{"status-active" if off.is_active else "status-inactive"}">'
+                    f'{"Active" if off.is_active else "Resigned"}</td>',
+                ]
+                for off in result.officers
+            ],
+        )
+        def truncate(text: str, limit: int) -> str:
+            return f"{text[:limit]}..." if len(text) > limit else text
 
-        # Vehicles
-        if result.vehicles:
-            html += """
-        <h2>Vehicles</h2>
-        <table>
-            <tr><th>Registration</th><th>Make</th><th>Model</th><th>Colour</th><th>MOT Status</th><th>MOT Expiry</th></tr>
-"""
-            for v in result.vehicles:
-                mot_class = "status-active" if v.mot_status == "PASSED" else "status-inactive"
-                html += f"""
-            <tr>
-                <td>{v.registration_number}</td>
-                <td>{v.make or '-'}</td>
-                <td>{v.model or '-'}</td>
-                <td>{v.colour or '-'}</td>
-                <td class="{mot_class}">{v.mot_status or '-'}</td>
-                <td>{v.mot_expiry_date or '-'}</td>
-            </tr>
-"""
-            html += "        </table>\n"
+        def mot_cell(status: Optional[str]) -> str:
+            cls = "status-active" if status in ("PASSED", "Valid") else "status-inactive"
+            return f'<td class="{cls}">{_esc(status or "-")}</td>'
 
-        # Legal Cases
-        if result.legal_cases:
-            html += """
-        <h2>Legal Cases</h2>
-        <table>
-            <tr><th>Citation</th><th>Case Name</th><th>Court</th><th>Date</th><th>Link</th></tr>
-"""
-            for l in result.legal_cases:
-                name = l.case_name[:60] + "..." if len(l.case_name) > 60 else l.case_name
-                link = f'<a href="{l.full_text_url}" target="_blank">View</a>' if l.full_text_url else "-"
-                html += f"""
-            <tr>
-                <td>{l.neutral_citation or '-'}</td>
-                <td>{name}</td>
-                <td>{l.court or '-'}</td>
-                <td>{l.date_judgment or '-'}</td>
-                <td>{link}</td>
-            </tr>
-"""
-            html += "        </table>\n"
+        add_html_table(
+            "Vehicles",
+            ["Registration", "Make", "Model", "Colour", "MOT Status", "MOT Expiry"],
+            [
+                [
+                    f"<td>{_esc(veh.registration_number)}</td>",
+                    f"<td>{_esc(veh.make or '-')}</td>",
+                    f"<td>{_esc(getattr(veh, 'model', None) or '-')}</td>",
+                    f"<td>{_esc(veh.colour or '-')}</td>",
+                    mot_cell(veh.mot_status),
+                    f"<td>{_esc(veh.mot_expiry_date or '-')}</td>",
+                ]
+                for veh in result.vehicles
+            ],
+        )
+        add_html_table(
+            "Legal Cases",
+            ["Citation", "Case Name", "Court", "Date", "Link"],
+            [
+                [
+                    f"<td>{_esc(case.neutral_citation or '-')}</td>",
+                    f"<td>{_esc(truncate(case.case_name, 60))}</td>",
+                    f"<td>{_esc(case.court or '-')}</td>",
+                    f"<td>{_esc(case.date_judgment or '-')}</td>",
+                    (
+                        f'<td><a href="{_esc(_safe_http_url(case.full_text_url))}" '
+                        f'target="_blank" rel="noopener noreferrer">View</a></td>'
+                        if _safe_http_url(case.full_text_url)
+                        else "<td>-</td>"
+                    ),
+                ]
+                for case in result.legal_cases
+            ],
+        )
+        add_html_table(
+            "Government Contracts",
+            ["Title", "Buyer", "Supplier", "Value", "Status"],
+            [
+                [
+                    f"<td>{_esc(truncate(contract.title, 50))}</td>",
+                    f"<td>{_esc(contract.buyer_name or '-')}</td>",
+                    f"<td>{_esc(contract.supplier_name or '-')}</td>",
+                    (
+                        f"<td>{_esc(f'£{contract.awarded_value:,.0f}')}</td>"
+                        if contract.awarded_value
+                        else "<td>-</td>"
+                    ),
+                    f"<td>{_esc(contract.status or '-')}</td>",
+                ]
+                for contract in result.contracts
+            ],
+        )
+        add_html_table(
+            "Charities",
+            ["Number", "Name", "Status", "Registered"],
+            [
+                [
+                    f"<td>{_esc(ch.charity_number)}</td>",
+                    f"<td>{_esc(ch.charity_name)}</td>",
+                    f"<td>{_esc(ch.charity_status or '-')}</td>",
+                    f"<td>{_esc(ch.date_of_registration or '-')}</td>",
+                ]
+                for ch in result.charities
+            ],
+        )
+        add_html_table(
+            "Sanctioned Entities",
+            ["Name", "Type", "Regime", "Nationality"],
+            [
+                [
+                    f"<td>{_esc(s.name)}</td>",
+                    f"<td>{_esc(s.entity_type)}</td>",
+                    f"<td>{_esc(s.regime or '-')}</td>",
+                    f"<td>{_esc(s.nationality or '-')}</td>",
+                ]
+                for s in result.sanctioned_entities
+            ],
+        )
+        add_html_table(
+            "Insolvency Records",
+            ["Name", "Type", "Status", "Date"],
+            [
+                [
+                    f"<td>{_esc(((r.forenames or '') + ' ' + r.surname).strip())}</td>",
+                    f"<td>{_esc(r.case_type)}</td>",
+                    f"<td>{_esc(r.status or '-')}</td>",
+                    f"<td>{_esc(r.start_date or '-')}</td>",
+                ]
+                for r in result.insolvency_records
+            ],
+        )
+        add_html_table(
+            "Gazette Notices",
+            ["Title", "Type", "Published"],
+            [
+                [
+                    f"<td>{_esc(g.title)}</td>",
+                    f"<td>{_esc(g.notice_type or '-')}</td>",
+                    f"<td>{_esc(g.publication_date or '-')}</td>",
+                ]
+                for g in result.gazette_notices
+            ],
+        )
 
-        # Contracts
-        if result.contracts:
-            html += """
-        <h2>Government Contracts</h2>
-        <table>
-            <tr><th>Title</th><th>Buyer</th><th>Supplier</th><th>Value</th><th>Status</th></tr>
-"""
-            for c in result.contracts:
-                title = c.title[:50] + "..." if len(c.title) > 50 else c.title
-                value = f"£{c.awarded_value:,.0f}" if c.awarded_value else "-"
-                html += f"""
-            <tr>
-                <td>{title}</td>
-                <td>{c.buyer_name or '-'}</td>
-                <td>{c.supplier_name or '-'}</td>
-                <td>{value}</td>
-                <td>{c.status or '-'}</td>
-            </tr>
-"""
-            html += "        </table>\n"
-
-        # Errors
         if result.errors:
-            html += "        <h2>Errors</h2>\n"
+            parts.append("        <h2>Errors</h2>\n")
             for source, error in result.errors.items():
-                html += f'        <div class="error"><strong>{source}:</strong> {error}</div>\n'
+                parts.append(
+                    f'        <div class="error"><strong>{_esc(source)}:</strong> '
+                    f"{_esc(error)}</div>\n"
+                )
 
-        html += """
-    </div>
-</body>
-</html>
-"""
-        return html
+        parts.append("\n    </div>\n</body>\n</html>\n")
+        return "".join(parts)
 
     def _profile_to_json(self, profile: EntityProfile) -> str:
         """Convert entity profile to JSON."""
@@ -481,21 +817,21 @@ class Exporter:
             "sources": profile.sources,
             "total_records": profile.total_records,
             "created_at": profile.created_at.isoformat(),
-            "companies": [self._serialize_value(c.model_dump()) for c in profile.companies],
-            "officers": [self._serialize_value(o.model_dump()) for o in profile.officers],
-            "legal_cases": [self._serialize_value(l.model_dump()) for l in profile.legal_cases],
-            "contracts": [self._serialize_value(c.model_dump()) for c in profile.contracts],
-            "vehicles": [self._serialize_value(v.model_dump()) for v in profile.vehicles],
-            "addresses": [self._serialize_value(a.model_dump()) for a in profile.addresses],
+            "companies": _dump_models(profile.companies),
+            "officers": _dump_models(profile.officers),
+            "legal_cases": _dump_models(profile.legal_cases),
+            "contracts": _dump_models(profile.contracts),
+            "vehicles": _dump_models(profile.vehicles),
+            "addresses": _dump_models(profile.addresses),
             "links": [
                 {
-                    "source_type": l.source_entity.entity_type.value,
-                    "target_type": l.target_entity.entity_type.value,
-                    "link_type": l.link_type,
-                    "confidence": l.confidence,
-                    "evidence": l.evidence,
+                    "source_type": link.source_entity.entity_type.value,
+                    "target_type": link.target_entity.entity_type.value,
+                    "link_type": link.link_type,
+                    "confidence": link.confidence,
+                    "evidence": link.evidence,
                 }
-                for l in profile.links
+                for link in profile.links
             ],
         }
         return json.dumps(data, indent=2, default=str)
@@ -504,22 +840,18 @@ class Exporter:
         """Convert entity profile to Markdown."""
         lines = [
             f"# Entity Profile: {profile.primary_name}",
-            f"",
+            "",
             f"**Type:** {profile.entity_type.value}",
             f"**Sources:** {', '.join(profile.sources)}",
             f"**Total Records:** {profile.total_records}",
             f"**Generated:** {profile.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}",
-            f"",
+            "",
         ]
-
-        # Addresses
         if profile.addresses:
             lines.extend(["## Known Addresses", ""])
             for addr in profile.addresses:
                 lines.append(f"- {addr}")
             lines.append("")
-
-        # Links/Correlations
         if profile.links:
             lines.extend(["## Cross-Source Correlations", ""])
             for link in profile.links:
@@ -531,20 +863,40 @@ class Exporter:
                 for ev in link.evidence:
                     lines.append(f"  - {ev}")
             lines.append("")
-
         return "\n".join(lines)
 
     def _profile_to_html(self, profile: EntityProfile) -> str:
-        """Convert entity profile to HTML."""
-        # Similar structure to _to_html but for profiles
+        """Convert entity profile to XSS-safe HTML."""
+        link_blocks: list[str] = []
+        for link in profile.links:
+            if link.confidence >= 0.8:
+                level = "high"
+            elif link.confidence >= 0.6:
+                level = "medium"
+            else:
+                level = "low"
+            src_type = _esc(link.source_entity.entity_type.value)
+            tgt_type = _esc(link.target_entity.entity_type.value)
+            ltype = _esc(link.link_type)
+            link_blocks.append(
+                f'        <div class="link">\n'
+                f'            <span class="confidence {level}">'
+                f"{int(link.confidence * 100)}%</span>\n"
+                f"            {src_type} → {tgt_type} ({ltype})\n"
+                f"        </div>"
+            )
+        links_html = "\n".join(link_blocks)
         return f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>Entity Profile: {profile.primary_name}</title>
+    <title>Entity Profile: {_esc(profile.primary_name)}</title>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }}
-        .container {{ max-width: 1200px; margin: 0 auto; background: white; padding: 30px; border-radius: 8px; }}
+        .container {{
+            max-width: 1200px; margin: 0 auto; background: white;
+            padding: 30px; border-radius: 8px;
+        }}
         h1 {{ color: #1a365d; }}
         .meta {{ color: #718096; }}
         .link {{ background: #f7fafc; padding: 10px; margin: 5px 0; border-radius: 5px; }}
@@ -556,19 +908,14 @@ class Exporter:
 </head>
 <body>
     <div class="container">
-        <h1>Entity Profile: {profile.primary_name}</h1>
+        <h1>Entity Profile: {_esc(profile.primary_name)}</h1>
         <p class="meta">
-            <strong>Type:</strong> {profile.entity_type.value} |
-            <strong>Sources:</strong> {', '.join(profile.sources)} |
+            <strong>Type:</strong> {_esc(profile.entity_type.value)} |
+            <strong>Sources:</strong> {_esc(', '.join(profile.sources))} |
             <strong>Records:</strong> {profile.total_records}
         </p>
         <h2>Correlations</h2>
-        {"".join(f'''
-        <div class="link">
-            <span class="confidence {'high' if l.confidence >= 0.8 else 'medium' if l.confidence >= 0.6 else 'low'}">{int(l.confidence*100)}%</span>
-            {l.source_entity.entity_type.value} → {l.target_entity.entity_type.value} ({l.link_type})
-        </div>
-        ''' for l in profile.links)}
+        {links_html}
     </div>
 </body>
 </html>
