@@ -69,6 +69,10 @@
                     <label for="opt-disqualified">Disqualified</label>
                 </div>
                 <div class="option-group">
+                    <input type="checkbox" id="opt-psc">
+                    <label for="opt-psc">PSC (company #)</label>
+                </div>
+                <div class="option-group">
                     <input type="checkbox" id="opt-sanctions" checked>
                     <label for="opt-sanctions">Sanctions</label>
                 </div>
@@ -118,10 +122,18 @@
         <div id="loading" class="loading">
             <div class="spinner"></div>
             <p>Searching across multiple databases...</p>
+            <button id="cancel-search-btn" class="secondary-btn" type="button">Cancel Search</button>
+        </div>
+
+        <!-- Search Error Banner (prevents blank screen on failure) -->
+        <div id="search-error-banner" class="error-banner" role="alert">
+            <span id="search-error-message"></span>
+            <button id="retry-search-btn" class="secondary-btn" type="button">Retry</button>
         </div>
 
         <!-- Results Section -->
         <section id="results-section" class="results-section">
+            <div id="source-status-bar" class="source-status-bar"></div>
             <div class="results-header">
                 <h2>Search Results</h2>
                 <div class="results-stats">
@@ -426,6 +438,7 @@
         }
     </style>
 
+    <script src="/static/js/state.js"></script>
     <script src="/static/js/app.js"></script>
 </body>
 </html>
