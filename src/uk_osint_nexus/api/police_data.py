@@ -149,8 +149,9 @@ class PoliceDataClient(BaseAPIClient):
         if date:
             params["date"] = date
 
+        encoded_cat = quote(category, safe="")
         try:
-            data = await self.get(f"/crimes-street/{category}", params=params)
+            data = await self.get(f"/crimes-street/{encoded_cat}", params=params)
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return []

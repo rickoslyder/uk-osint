@@ -65,10 +65,37 @@
     function sanitizeUrl(url) {
         if (typeof url !== 'string') return null;
         const trimmed = url.trim();
-        if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+        const lower = trimmed.toLowerCase();
+        if (lower.startsWith('https://') || lower.startsWith('http://')) {
             return trimmed;
         }
         return null;
+    }
+
+    function formatApiErrorDetail(detail, fallback = 'Request failed') {
+        if (typeof detail === 'string' && detail.trim()) {
+            return detail;
+        }
+        if (Array.isArray(detail)) {
+            const messages = detail
+                .map((item) => {
+                    if (typeof item === 'string') return item;
+                    if (item && typeof item === 'object') {
+                        const loc = Array.isArray(item.loc) ? item.loc.join('.') : '';
+                        const msg = item.msg || item.message || JSON.stringify(item);
+                        return loc ? `${loc}: ${msg}` : String(msg);
+                    }
+                    return String(item);
+                })
+                .filter(Boolean);
+            if (messages.length > 0) {
+                return messages.join('; ');
+            }
+        }
+        if (detail && typeof detail === 'object') {
+            return detail.msg || detail.message || JSON.stringify(detail);
+        }
+        return fallback;
     }
 
     function getTabCounts(data) {
@@ -193,22 +220,24 @@
                 const data = action.data;
                 const phase = classifyResponsePhase(data);
                 if (phase === 'error') {
-                    const failedSources = Object.keys(data.errors || {});
+                    const failedSources = Object.keys((data && data.errors) || {});
                     const errSummary =
                         failedSources.length > 0
                             ? `All selected sources failed (${failedSources.join(', ')})`
                             : 'Search failed across selected sources';
+                    const safeData =
+                        data && typeof data === 'object' ? data : state.search.lastSuccessfulData;
                     return {
                         ...state,
                         search: {
                             phase: 'error',
                             requestId: state.search.requestId,
                             query: state.search.query,
-                            data,
+                            data: safeData,
                             lastSuccessfulData: state.search.lastSuccessfulData,
                             error: errSummary,
                         },
-                        activeTab: selectInitialTab(data),
+                        activeTab: selectInitialTab(safeData),
                     };
                 }
                 return {
@@ -226,9 +255,24 @@
             }
 
             case 'SEARCH_ERROR': {
-                // Ignore stale responses and aborts from superseded requests
-                if (action.requestId !== state.search.requestId || action.isAbort) {
+                // Ignore errors and aborts from superseded/stale requests
+                if (action.requestId !== state.search.requestId) {
                     return state;
+                }
+                if (action.isAbort) {
+                    const restored = state.search.lastSuccessfulData;
+                    const restoredPhase = restored ? classifyResponsePhase(restored) : 'idle';
+                    return {
+                        ...state,
+                        search: {
+                            phase: restoredPhase === 'error' ? 'idle' : restoredPhase,
+                            requestId: state.search.requestId,
+                            query: state.search.query,
+                            data: restored,
+                            lastSuccessfulData: restored,
+                            error: null,
+                        },
+                    };
                 }
                 return {
                     ...state,
@@ -303,8 +347,20 @@
             }
 
             case 'MODAL_ERROR': {
-                if (action.requestId !== state.modal.requestId || action.isAbort) {
+                if (action.requestId !== state.modal.requestId) {
                     return state;
+                }
+                if (action.isAbort) {
+                    return {
+                        ...state,
+                        modal: {
+                            phase: 'closed',
+                            requestId: state.modal.requestId,
+                            companyNumber: null,
+                            company: null,
+                            error: null,
+                        },
+                    };
                 }
                 return {
                     ...state,
@@ -341,6 +397,7 @@
         SOURCE_CHECKBOX_MAP,
         escapeHtml,
         sanitizeUrl,
+        formatApiErrorDetail,
         getTabCounts,
         selectInitialTab,
         buildSearchParams,

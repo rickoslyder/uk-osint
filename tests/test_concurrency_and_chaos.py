@@ -8,6 +8,7 @@ import pytest
 from uk_osint_nexus.api.base import APIError, BaseAPIClient
 from uk_osint_nexus.api.charity_commission import CharityCommissionClient
 from uk_osint_nexus.api.companies_house import CompaniesHouseClient
+from uk_osint_nexus.api.companies_house_extended import CompaniesHouseExtendedClient
 from uk_osint_nexus.api.contracts_finder import ContractsFinderClient
 from uk_osint_nexus.api.cqc import CQCClient
 from uk_osint_nexus.api.fca_register import FCARegisterClient
@@ -481,3 +482,376 @@ async def test_unified_search_preserves_partial_results_on_timeout_and_errors():
         assert by_source[SourceId.BAILII].status == SourceStatus.OK
         assert by_source[SourceId.GAZETTE].status == SourceStatus.ERROR
         assert by_source[SourceId.UK_SANCTIONS].status == SourceStatus.TIMEOUT
+
+
+async def test_circuit_breaker_half_open_unexpected_error_and_no_probe_hijack():
+    """Verify HALF_OPEN probe never deadlocks on unexpected exceptions and cannot be hijacked."""
+    clock = FakeClock(0.0)
+    probe_gate = asyncio.Event()
+    slow_gate = asyncio.Event()
+    mode = "fail_500"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/slow":
+            await slow_gate.wait()
+            return httpx.Response(200, json={"slow": True})
+        if mode == "fail_500":
+            return httpx.Response(500, text="down")
+        if mode == "unexpected":
+            raise RuntimeError("unexpected transport crash")
+        if mode == "probe_hang":
+            await probe_gate.wait()
+            return httpx.Response(200, json={"recovered": True})
+        return httpx.Response(200, json={"ok": True})
+
+    client = _DummyClient(
+        base_url="https://example.gov.uk",
+        max_retries=0,
+        circuit_breaker_config=CircuitBreakerConfig(
+            failure_threshold=1, recovery_timeout_seconds=10.0
+        ),
+        clock=clock,
+        sleeper=noop_sleep,
+        transport=httpx.MockTransport(handler),
+    )
+
+    async with client:
+        # 1. Start a non-probe request while breaker is CLOSED
+        non_probe_task = asyncio.create_task(client.get("/slow"))
+        await asyncio.sleep(0)
+
+        # Trip breaker to OPEN
+        with pytest.raises(APIError):
+            await client.get("/check")
+        assert client.circuit_breaker.state == CircuitState.OPEN
+
+        # Advance past recovery window -> HALF_OPEN
+        clock.advance(10.0)
+        assert client.circuit_breaker.state == CircuitState.HALF_OPEN
+
+        # 2. Unexpected non-httpx exception during HALF_OPEN probe must release slot (no deadlock)
+        mode = "unexpected"
+        with pytest.raises(RuntimeError, match="unexpected transport crash"):
+            await client.get("/check")
+        assert client.circuit_breaker.state == CircuitState.HALF_OPEN
+
+        # 3. Start a real HALF_OPEN probe; then cancel the old non-probe request.
+        #    Cancelling the non-probe request MUST NOT hijack/release the live probe slot!
+        mode = "probe_hang"
+        probe_task = asyncio.create_task(client.get("/check"))
+        await asyncio.sleep(0)
+
+        non_probe_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await non_probe_task
+
+        # A third request must still see CIRCUIT_OPEN while probe_task is in flight
+        with pytest.raises(APIError) as exc_open:
+            await client.get("/check")
+        assert exc_open.value.error_code == ErrorCode.CIRCUIT_OPEN
+
+        # Probe finishes -> breaker closes cleanly
+        probe_gate.set()
+        assert await probe_task == {"recovered": True}
+        assert client.circuit_breaker.state == CircuitState.CLOSED
+
+
+async def test_base_client_close_detaches_reference_before_aclose():
+    """Verify BaseAPIClient.close() detaches self._client even if aclose() raises."""
+    close_calls = 0
+
+    class _FailingCloseClient:
+        async def aclose(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            raise RuntimeError("aclose exploded")
+
+    client = _DummyClient(base_url="https://example.gov.uk")
+    client._client = _FailingCloseClient()  # type: ignore[assignment]
+
+    with pytest.raises(RuntimeError, match="aclose exploded"):
+        await client.close()
+    assert client._client is None
+    assert close_calls == 1
+
+    # Second close() is a no-op and does not invoke aclose() again
+    await client.close()
+    assert close_calls == 1
+
+
+async def test_single_flight_cache_serializes_across_async_cancel_unwind():
+    """Verify peak_active <= 1 even when a new caller arrives during a cancelled loader's unwind."""
+    clock = FakeClock(0.0)
+    cache: SingleFlightCache[str, str] = SingleFlightCache(ttl_seconds=60.0, clock=clock)
+
+    active = 0
+    peak_active = 0
+    loads = 0
+    entered_loader = asyncio.Event()
+    unwind_started = asyncio.Event()
+    allow_unwind_finish = asyncio.Event()
+
+    async def loader() -> str:
+        nonlocal active, peak_active, loads
+        loads += 1
+        active += 1
+        peak_active = max(peak_active, active)
+        run_id = loads
+        try:
+            if run_id == 1:
+                entered_loader.set()
+                await asyncio.Future()  # wait until cancelled
+            await asyncio.sleep(0)
+            return f"result-{run_id}"
+        except asyncio.CancelledError:
+            unwind_started.set()
+            await allow_unwind_finish.wait()
+            raise
+        finally:
+            active -= 1
+
+    t1 = asyncio.create_task(cache.get_or_load("key", loader))
+    await entered_loader.wait()
+
+    # Cancel sole caller -> loader #1 enters async cancel unwind
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+    await unwind_started.wait()
+    assert active == 1
+
+    # Immediately launch two new callers while loader #1 is STILL unwinding
+    t2 = asyncio.create_task(cache.get_or_load("key", loader))
+    t3 = asyncio.create_task(cache.get_or_load("key", loader))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # Loader #2 must NOT have started yet!
+    assert loads == 1
+    assert active == 1
+    assert peak_active == 1
+
+    # Allow loader #1 to finish unwinding -> t2 & t3 coalesce into loader #2
+    allow_unwind_finish.set()
+    r2, r3 = await asyncio.gather(t2, t3)
+    assert r2 == "result-2"
+    assert r3 == "result-2"
+    assert loads == 2
+    assert active == 0
+    assert peak_active == 1
+    assert cache.in_flight_count == 0
+    assert len(cache._cancelling) == 0
+
+
+async def test_unified_search_timeouts_trip_breaker_and_surface_circuit_open():
+    """Verify per-source timeouts trip the breaker and SKIPPED_CIRCUIT_OPEN surfaces in errors."""
+    hung_gate = asyncio.Event()
+
+    async def hanging_gazette(_req: httpx.Request) -> httpx.Response:
+        await hung_gate.wait()
+        return httpx.Response(200, text="<feed/>")
+
+    async def ok_bailii(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text='<a href="/uk/cases/UKSC/2024/1.html">[2024] UKSC 1 - Test Case</a>',
+        )
+
+    async with UnifiedSearch() as searcher:
+        gaz = GazetteClient(
+            max_retries=0,
+            circuit_breaker_config=CircuitBreakerConfig(
+                failure_threshold=2, recovery_timeout_seconds=60.0
+            ),
+            sleeper=noop_sleep,
+            transport=httpx.MockTransport(hanging_gazette),
+        )
+        searcher._clients[SourceId.GAZETTE] = gaz
+        searcher._clients[SourceId.BAILII] = BAILIIScraper(
+            max_retries=0,
+            sleeper=noop_sleep,
+            transport=httpx.MockTransport(ok_bailii),
+        )
+
+        # Two consecutive per-source timeouts trip Gazette's circuit breaker
+        for _ in range(2):
+            res = await searcher.search(
+                "Acme",
+                SearchOptions(sources=DataSources.GAZETTE, per_source_timeout=0.02),
+            )
+            assert res.search_status == SearchStatus.FAILED
+            assert res.source_outcomes[0].status == SourceStatus.TIMEOUT
+
+        assert gaz.circuit_breaker.state == CircuitState.OPEN
+
+        # Sole source with open breaker -> FAILED + SKIPPED_CIRCUIT_OPEN in result.errors
+        res_open = await searcher.search(
+            "Acme",
+            SearchOptions(sources=DataSources.GAZETTE, per_source_timeout=0.05),
+        )
+        assert res_open.search_status == SearchStatus.FAILED
+        assert "gazette" in res_open.errors
+        assert res_open.source_outcomes[0].status == SourceStatus.SKIPPED_CIRCUIT_OPEN
+
+        # Mixed with healthy source -> PARTIAL + SKIPPED_CIRCUIT_OPEN still in result.errors
+        res_mixed = await searcher.search(
+            "Acme",
+            SearchOptions(
+                sources=DataSources.GAZETTE | DataSources.BAILII,
+                per_source_timeout=0.05,
+            ),
+        )
+        assert res_mixed.search_status == SearchStatus.PARTIAL
+        assert len(res_mixed.legal_cases) == 1
+        assert "gazette" in res_mixed.errors
+
+
+async def test_unified_search_subcall_error_code_and_partial_status_consistency():
+    """Verify CompaniesHouse/FCA sub-calls preserve ErrorCode and mark partial failures PARTIAL."""
+
+    # 1. CompaniesHouse: companies succeeds, officers fails -> PARTIAL with error surfaced
+    def ch_partial_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/search/companies":
+            return httpx.Response(
+                200,
+                json={"items": [{"company_number": "00000001", "title": "Acme Ltd"}]},
+            )
+        return httpx.Response(503, text="officers unavailable")
+
+    async with UnifiedSearch(companies_house_key="test-key") as searcher:
+        searcher._clients[SourceId.COMPANIES_HOUSE] = CompaniesHouseClient(
+            api_key="test-key",
+            max_retries=0,
+            sleeper=noop_sleep,
+            transport=httpx.MockTransport(ch_partial_handler),
+        )
+        res = await searcher.search(
+            "Acme",
+            SearchOptions(sources=DataSources.COMPANIES_HOUSE, include_officers=True),
+        )
+        assert len(res.companies) == 1
+        assert "companies_house" in res.errors
+        assert res.search_status == SearchStatus.PARTIAL
+
+    # 2. CompaniesHouse: both sub-calls time out -> preserves TIMEOUT code & status
+    def ch_timeout_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(504, text="gateway timeout")
+
+    async with UnifiedSearch(companies_house_key="test-key") as searcher:
+        searcher._clients[SourceId.COMPANIES_HOUSE] = CompaniesHouseClient(
+            api_key="test-key",
+            max_retries=0,
+            sleeper=noop_sleep,
+            transport=httpx.MockTransport(ch_timeout_handler),
+        )
+        res = await searcher.search(
+            "Acme",
+            SearchOptions(sources=DataSources.COMPANIES_HOUSE, include_officers=True),
+        )
+        assert res.search_status == SearchStatus.FAILED
+        assert res.source_outcomes[0].status == SourceStatus.TIMEOUT
+        assert res.source_outcomes[0].error_code == ErrorCode.TIMEOUT
+
+    # 3. FCA Register: firms succeeds + individuals fails -> PARTIAL; 401 -> AUTH_ERROR preserved
+    def fca_partial_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("type") == "firm":
+            return httpx.Response(
+                200,
+                json={"Data": [{"FRN": "123456", "Organisation Name": "Acme Capital"}]},
+            )
+        return httpx.Response(503, text="individuals down")
+
+    async with UnifiedSearch(fca_key="k", fca_email="a@b.com") as searcher:
+        searcher._clients[SourceId.FCA_REGISTER] = FCARegisterClient(
+            api_key="k",
+            email="a@b.com",
+            max_retries=0,
+            sleeper=noop_sleep,
+            transport=httpx.MockTransport(fca_partial_handler),
+        )
+        res = await searcher.search(
+            "Acme",
+            SearchOptions(sources=DataSources.FCA_REGISTER, include_officers=True),
+        )
+        assert len(res.fca_firms) == 1
+        assert "fca_register" in res.errors
+        assert res.search_status == SearchStatus.PARTIAL
+
+    def fca_auth_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="Unauthorized")
+
+    async with UnifiedSearch(fca_key="k", fca_email="a@b.com") as searcher:
+        searcher._clients[SourceId.FCA_REGISTER] = FCARegisterClient(
+            api_key="k",
+            email="a@b.com",
+            max_retries=0,
+            sleeper=noop_sleep,
+            transport=httpx.MockTransport(fca_auth_handler),
+        )
+        res = await searcher.search(
+            "Acme",
+            SearchOptions(sources=DataSources.FCA_REGISTER, include_officers=True),
+        )
+        assert res.search_status == SearchStatus.FAILED
+        assert res.source_outcomes[0].error_code == ErrorCode.AUTH_ERROR
+
+
+async def test_adapters_quote_dynamic_url_path_segments():
+    """Verify dynamic path segments are URL-encoded to prevent path/query injection."""
+    captured: list[httpx.Request] = []
+    payload = "../admin?inject=1#frag"
+
+    def record_handler(req: httpx.Request) -> httpx.Response:
+        captured.append(req)
+        return httpx.Response(200, json={})
+
+    transport = httpx.MockTransport(record_handler)
+
+    async with CompaniesHouseClient(
+        api_key="k", max_retries=0, sleeper=noop_sleep, transport=transport
+    ) as ch:
+        await ch.get_company(payload)
+        await ch.get_company_officers(payload)
+        await ch.get_officer_appointments(payload)
+        await ch.get_company_filing_history(payload)
+        await ch.get_disqualified_officer(payload)
+
+    async with CompaniesHouseExtendedClient(
+        api_key="k", max_retries=0, sleeper=noop_sleep, transport=transport
+    ) as che:
+        await che.get_disqualified_officer(payload)
+        await che.get_company_pscs(payload)
+        await che.get_company_charges(payload)
+        await che.get_overseas_entity(payload)
+
+    async with FCARegisterClient(
+        api_key="k", email="e@x.com", max_retries=0, sleeper=noop_sleep, transport=transport
+    ) as fca:
+        await fca.get_firm(payload)
+        await fca.get_firm_individuals(payload)
+        await fca.get_firm_permissions(payload)
+        await fca.get_firm_disciplinary_history(payload)
+        await fca.get_individual(payload)
+
+    async with CQCClient(max_retries=0, sleeper=noop_sleep, transport=transport) as cqc:
+        await cqc.get_location(payload)
+        await cqc.get_provider(payload)
+        await cqc.get_provider_locations(payload)
+
+    async with ContractsFinderClient(
+        max_retries=0, sleeper=noop_sleep, transport=transport
+    ) as cf:
+        await cf.get_contract(payload)
+
+    async with PoliceDataClient(
+        max_retries=0, sleeper=noop_sleep, transport=transport
+    ) as police:
+        await police.get_crimes_at_location(51.5, -0.1, category=payload)
+
+    assert len(captured) == 19
+    for req in captured:
+        assert "inject" not in req.url.params, f"Query injection leaked in {req.url}"
+        raw_path = req.url.raw_path.decode("ascii")
+        assert "%2F" in raw_path, f"Slash not percent-encoded in {raw_path}"
+        assert "%3F" in raw_path, f"Question mark not percent-encoded in {raw_path}"
+        assert "%23" in raw_path, f"Hash not percent-encoded in {raw_path}"

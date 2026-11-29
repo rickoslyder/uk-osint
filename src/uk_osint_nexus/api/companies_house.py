@@ -7,6 +7,7 @@ Authentication: API key via HTTP Basic Auth (key as username, no password)
 
 import base64
 from typing import Any, Optional
+from urllib.parse import quote
 
 from ..models.entities import Address, Company, Officer
 from ..primitives.parsing import as_dict, as_list, normalize_company_number, parse_date
@@ -173,7 +174,8 @@ class CompaniesHouseClient(BaseAPIClient):
     async def get_company(self, company_number: str) -> Company:
         """Get detailed company profile by company number."""
         normalized = normalize_company_number(company_number)
-        data = as_dict(await self.get(f"/company/{normalized}"))
+        encoded = quote(normalized, safe="")
+        data = as_dict(await self.get(f"/company/{encoded}"))
         return self._parse_company(data)
 
     async def get_company_officers(
@@ -185,6 +187,7 @@ class CompaniesHouseClient(BaseAPIClient):
     ) -> list[Officer]:
         """Get officers for a company."""
         normalized = normalize_company_number(company_number)
+        encoded = quote(normalized, safe="")
         params: dict[str, Any] = {
             "items_per_page": items_per_page,
             "start_index": start_index,
@@ -192,7 +195,7 @@ class CompaniesHouseClient(BaseAPIClient):
         if register_type:
             params["register_type"] = register_type
 
-        data = as_dict(await self.get(f"/company/{normalized}/officers", params=params))
+        data = as_dict(await self.get(f"/company/{encoded}/officers", params=params))
         return [
             self._parse_officer(item, company_number=normalized)
             for item in as_list(data.get("items"))
@@ -206,11 +209,12 @@ class CompaniesHouseClient(BaseAPIClient):
         start_index: int = 0,
     ) -> list[Officer]:
         """Get all company appointments for an officer."""
+        encoded_id = quote(officer_id, safe="")
         params = {
             "items_per_page": items_per_page,
             "start_index": start_index,
         }
-        data = as_dict(await self.get(f"/officers/{officer_id}/appointments", params=params))
+        data = as_dict(await self.get(f"/officers/{encoded_id}/appointments", params=params))
         return [
             self._parse_officer(item)
             for item in as_list(data.get("items"))
@@ -226,6 +230,7 @@ class CompaniesHouseClient(BaseAPIClient):
     ) -> list[dict[str, Any]]:
         """Get filing history for a company."""
         normalized = normalize_company_number(company_number)
+        encoded = quote(normalized, safe="")
         params: dict[str, Any] = {
             "items_per_page": items_per_page,
             "start_index": start_index,
@@ -233,7 +238,7 @@ class CompaniesHouseClient(BaseAPIClient):
         if category:
             params["category"] = category
 
-        data = as_dict(await self.get(f"/company/{normalized}/filing-history", params=params))
+        data = as_dict(await self.get(f"/company/{encoded}/filing-history", params=params))
         return [item for item in as_list(data.get("items")) if isinstance(item, dict)]
 
     async def get_company_with_officers(self, company_number: str) -> Company:
@@ -244,8 +249,9 @@ class CompaniesHouseClient(BaseAPIClient):
 
     async def get_disqualified_officer(self, officer_id: str) -> Optional[Any]:
         """Check if an officer is disqualified (returns None on 404)."""
+        encoded_id = quote(officer_id, safe="")
         try:
-            data = await self.get(f"/disqualified-officers/natural/{officer_id}")
+            data = await self.get(f"/disqualified-officers/natural/{encoded_id}")
             return as_dict(data) or None
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:

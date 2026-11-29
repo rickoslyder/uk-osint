@@ -148,19 +148,24 @@ class CircuitBreaker:
         """Number of consecutive trippable failures."""
         return self._consecutive_failures
 
-    def allow_request(self) -> bool:
-        """Return True and reserve a probe slot if a request is permitted."""
+    def acquire(self) -> tuple[bool, bool]:
+        """Return ``(allowed, is_probe)`` reserving a half-open probe slot if needed."""
         effective = self.state
         if effective == CircuitState.CLOSED:
-            return True
+            return True, False
         if effective == CircuitState.OPEN:
-            return False
+            return False, False
         # HALF_OPEN: permit exactly one probe request at a time
         if not self._probe_in_flight:
             self._state = CircuitState.HALF_OPEN
             self._probe_in_flight = True
-            return True
-        return False
+            return True, True
+        return False, False
+
+    def allow_request(self) -> bool:
+        """Return True and reserve a probe slot if a request is permitted."""
+        allowed, _ = self.acquire()
+        return allowed
 
     def record_success(self) -> None:
         """Record a successful upstream response (or non-failure like 404)."""

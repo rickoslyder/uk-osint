@@ -30,6 +30,7 @@ class _InFlight(Generic[V]):
     def __init__(self, task: asyncio.Task[V]):
         self.task = task
         self.waiters = 0
+        self.done = asyncio.Event()
 
 
 class SingleFlightCache(Generic[K, V]):
@@ -49,6 +50,7 @@ class SingleFlightCache(Generic[K, V]):
         self._clock = clock
         self._entries: OrderedDict[K, _CacheEntry[V]] = OrderedDict()
         self._in_flight: dict[K, _InFlight[V]] = {}
+        self._cancelling: dict[K, _InFlight[V]] = {}
 
     def get_if_fresh(self, key: K) -> Optional[V]:
         """Return cached value if present and not expired, else None."""
@@ -103,36 +105,40 @@ class SingleFlightCache(Generic[K, V]):
         ttl_seconds: Optional[float] = None,
     ) -> V:
         """Return fresh cached value or coalesce concurrent calls into one ``loader()`` run."""
-        now = self._clock()
-        existing = self._entries.get(key)
-        if existing is not None and now < existing.expires_at:
-            self._entries.move_to_end(key)
-            return existing.value
+        while True:
+            now = self._clock()
+            existing = self._entries.get(key)
+            if existing is not None and now < existing.expires_at:
+                self._entries.move_to_end(key)
+                return existing.value
 
-        flight = self._in_flight.get(key)
-        if flight is None:
-            flight = self._start_flight(key, loader, ttl_seconds)
+            cancelling = self._cancelling.get(key)
+            if cancelling is not None and not cancelling.done.is_set():
+                # Wait for any unwinding cancelled loader on this key before starting another
+                # so at most one loader executes concurrently per key (peak_active <= 1).
+                await cancelling.done.wait()
+                continue
 
-        flight.waiters += 1
-        try:
-            return await asyncio.shield(flight.task)
-        except asyncio.CancelledError:
-            flight.waiters -= 1
-            if flight.waiters <= 0 and not flight.task.done():
-                flight.task.cancel()
-                # Detach slot immediately so a subsequent caller starts a clean fetch
-                if self._in_flight.get(key) is flight:
-                    del self._in_flight[key]
-            raise
-        except Exception:
-            flight.waiters -= 1
-            if self.stale_on_error:
-                stale = self._entries.get(key)
-                if stale is not None:
-                    return stale.value
-            raise
-        else:
-            flight.waiters -= 1
+            flight = self._in_flight.get(key)
+            if flight is None:
+                flight = self._start_flight(key, loader, ttl_seconds)
+
+            flight.waiters += 1
+            try:
+                return await asyncio.shield(flight.task)
+            except Exception:
+                if self.stale_on_error:
+                    stale = self._entries.get(key)
+                    if stale is not None:
+                        return stale.value
+                raise
+            finally:
+                flight.waiters -= 1
+                if flight.waiters <= 0 and not flight.task.done():
+                    if self._in_flight.get(key) is flight:
+                        del self._in_flight[key]
+                        self._cancelling[key] = flight
+                    flight.task.cancel()
 
     def _start_flight(
         self,
@@ -140,6 +146,18 @@ class SingleFlightCache(Generic[K, V]):
         loader: Callable[[], Awaitable[V]],
         ttl_seconds: Optional[float],
     ) -> _InFlight[V]:
+        flight_ref: list[_InFlight[V]] = []
+
+        def _cleanup() -> None:
+            if not flight_ref:
+                return
+            fl = flight_ref[0]
+            if self._in_flight.get(key) is fl:
+                del self._in_flight[key]
+            if self._cancelling.get(key) is fl:
+                del self._cancelling[key]
+            fl.done.set()
+
         async def _run() -> V:
             try:
                 value = await loader()
@@ -147,18 +165,17 @@ class SingleFlightCache(Generic[K, V]):
                 return value
             finally:
                 # Always remove this flight slot so errors/cancellations never poison the cache.
-                current = self._in_flight.get(key)
-                if current is not None and current.task is asyncio.current_task():
-                    del self._in_flight[key]
+                _cleanup()
 
         task: asyncio.Task[V] = asyncio.create_task(_run())
-        task.add_done_callback(self._consume_abandoned_exception)
         flight = _InFlight(task=task)
+        flight_ref.append(flight)
         self._in_flight[key] = flight
-        return flight
 
-    @staticmethod
-    def _consume_abandoned_exception(task: asyncio.Task[V]) -> None:
-        """Prevent 'Task exception was never retrieved' warnings when waiters cancel."""
-        if not task.cancelled():
-            task.exception()
+        def _on_done(done_task: asyncio.Task[V]) -> None:
+            _cleanup()
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_done)
+        return flight

@@ -7,6 +7,7 @@ Authentication: API key via X-Auth-Key header + email via X-Auth-Email
 
 from datetime import date
 from typing import Any, Optional
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field
 
@@ -188,8 +189,9 @@ class FCARegisterClient(BaseAPIClient):
 
     async def get_firm(self, frn: str) -> Optional[FCAFirm]:
         """Get detailed firm information by FRN (None on 404)."""
+        encoded_frn = quote(frn, safe="")
         try:
-            data = await self.get(f"/Firm/{frn}")
+            data = await self.get(f"/Firm/{encoded_frn}")
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return None
@@ -204,8 +206,9 @@ class FCARegisterClient(BaseAPIClient):
 
     async def get_firm_individuals(self, frn: str) -> list[FCAIndividual]:
         """Get individuals at a firm."""
+        encoded_frn = quote(frn, safe="")
         try:
-            data = await self.get(f"/Firm/{frn}/Individuals")
+            data = await self.get(f"/Firm/{encoded_frn}/Individuals")
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return []
@@ -221,8 +224,9 @@ class FCARegisterClient(BaseAPIClient):
 
     async def get_firm_permissions(self, frn: str) -> list[str]:
         """Get regulated permissions for a firm."""
+        encoded_frn = quote(frn, safe="")
         try:
-            data = await self.get(f"/Firm/{frn}/Permissions")
+            data = await self.get(f"/Firm/{encoded_frn}/Permissions")
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return []
@@ -240,8 +244,9 @@ class FCARegisterClient(BaseAPIClient):
 
     async def get_firm_disciplinary_history(self, frn: str) -> list[dict[str, Any]]:
         """Get disciplinary history for a firm."""
+        encoded_frn = quote(frn, safe="")
         try:
-            data = await self.get(f"/Firm/{frn}/DisciplinaryHistory")
+            data = await self.get(f"/Firm/{encoded_frn}/DisciplinaryHistory")
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return []
@@ -262,8 +267,9 @@ class FCARegisterClient(BaseAPIClient):
 
     async def get_individual(self, irn: str) -> Optional[FCAIndividual]:
         """Get individual details by IRN (None on 404)."""
+        encoded_irn = quote(irn, safe="")
         try:
-            data = await self.get(f"/Individuals/{irn}")
+            data = await self.get(f"/Individuals/{encoded_irn}")
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return None

@@ -124,15 +124,76 @@ test('error never leaves blank screen and cancel restores previous results', () 
     assert.equal(s.search.error, 'Gateway Timeout');
     assert.equal(s.search.data.query, 'Acme');
 
-    // AbortError is silently ignored
+    // Current-request AbortError exits loading cleanly and restores previous results (never strands spinner)
     s = stateApi.reduceAppState(s, { type: 'SEARCH_START', query: 'Aborted' });
+    const abortedReqId = s.search.requestId;
+    assert.equal(s.search.phase, 'loading');
     s = stateApi.reduceAppState(s, {
         type: 'SEARCH_ERROR',
-        requestId: s.search.requestId,
+        requestId: abortedReqId,
         isAbort: true,
         error: 'The operation was aborted',
     });
-    assert.equal(s.search.phase, 'loading');
+    assert.equal(s.search.phase, 'success');
+    assert.equal(s.search.data.query, 'Acme');
+    assert.equal(s.search.error, null);
+
+    // Current-request AbortError with NO prior results exits loading cleanly to idle
+    let fresh = stateApi.createInitialState();
+    fresh = stateApi.reduceAppState(fresh, { type: 'SEARCH_START', query: 'FirstAborted' });
+    fresh = stateApi.reduceAppState(fresh, {
+        type: 'SEARCH_ERROR',
+        requestId: fresh.search.requestId,
+        isAbort: true,
+        error: 'The operation was aborted',
+    });
+    assert.equal(fresh.search.phase, 'idle');
+    assert.equal(fresh.search.data, null);
+    assert.equal(fresh.search.error, null);
+
+    // Stale AbortError from superseded request MUST still be ignored while newer request loads
+    let staleTest = stateApi.createInitialState();
+    staleTest = stateApi.reduceAppState(staleTest, { type: 'SEARCH_START', query: 'Req1' });
+    const r1 = staleTest.search.requestId;
+    staleTest = stateApi.reduceAppState(staleTest, { type: 'SEARCH_START', query: 'Req2' });
+    staleTest = stateApi.reduceAppState(staleTest, {
+        type: 'SEARCH_ERROR',
+        requestId: r1,
+        isAbort: true,
+        error: 'The operation was aborted',
+    });
+    assert.equal(staleTest.search.phase, 'loading');
+    assert.equal(staleTest.search.query, 'Req2');
+});
+
+test('SEARCH_SUCCESS handles null payload and search_status === failed safely', () => {
+    let s = stateApi.createInitialState();
+    s = stateApi.reduceAppState(s, { type: 'SEARCH_START', query: 'NullPayload' });
+    s = stateApi.reduceAppState(s, {
+        type: 'SEARCH_SUCCESS',
+        requestId: s.search.requestId,
+        data: null,
+    });
+    assert.equal(s.search.phase, 'error');
+    assert.equal(s.search.data, null);
+    assert.match(s.search.error, /failed/i);
+
+    // All selected sources failed payload
+    s = stateApi.reduceAppState(s, { type: 'SEARCH_START', query: 'AllFailed' });
+    s = stateApi.reduceAppState(s, {
+        type: 'SEARCH_SUCCESS',
+        requestId: s.search.requestId,
+        data: makePayload({
+            query: 'AllFailed',
+            search_status: 'failed',
+            total_results: 0,
+            companies: [],
+            errors: { gazette: 'HTTP 503', bailii: 'Timed out' },
+        }),
+    });
+    assert.equal(s.search.phase, 'error');
+    assert.match(s.search.error, /gazette/);
+    assert.match(s.search.error, /bailii/);
 });
 
 test('modal reducer drops stale company responses and closes cleanly', () => {
@@ -161,18 +222,56 @@ test('modal reducer drops stale company responses and closes cleanly', () => {
 
     s = stateApi.reduceAppState(s, { type: 'MODAL_CLOSE' });
     assert.equal(s.modal.phase, 'closed');
+
+    // Stale MODAL_ERROR(isAbort: true) is ignored; current MODAL_ERROR(isAbort: true) closes cleanly
+    s = stateApi.reduceAppState(s, { type: 'MODAL_START', companyNumber: '00000003' });
+    const m3 = s.modal.requestId;
+    s = stateApi.reduceAppState(s, { type: 'MODAL_START', companyNumber: '00000004' });
+    const m4 = s.modal.requestId;
+    s = stateApi.reduceAppState(s, {
+        type: 'MODAL_ERROR',
+        requestId: m3,
+        isAbort: true,
+        error: 'Aborted',
+    });
+    assert.equal(s.modal.phase, 'loading');
+    assert.equal(s.modal.companyNumber, '00000004');
+
+    s = stateApi.reduceAppState(s, {
+        type: 'MODAL_ERROR',
+        requestId: m4,
+        isAbort: true,
+        error: 'Aborted',
+    });
+    assert.equal(s.modal.phase, 'closed');
+    assert.equal(s.modal.companyNumber, null);
+    assert.equal(s.modal.error, null);
 });
 
-test('escapeHtml neutralizes single/double quotes and sanitizeUrl blocks javascript:', () => {
+test('escapeHtml neutralizes quotes, sanitizeUrl is case-insensitive, and formatApiErrorDetail formats FastAPI errors', () => {
     assert.equal(
         stateApi.escapeHtml(`O'Reilly & "Co" <script>`),
         'O&#39;Reilly &amp; &quot;Co&quot; &lt;script&gt;'
     );
     assert.equal(stateApi.sanitizeUrl('https://www.bailii.org/case/1'), 'https://www.bailii.org/case/1');
-    assert.equal(stateApi.sanitizeUrl('http://example.com'), 'http://example.com');
+    assert.equal(stateApi.sanitizeUrl('HTTPS://www.bailii.org/case/1'), 'HTTPS://www.bailii.org/case/1');
+    assert.equal(stateApi.sanitizeUrl('Http://example.com'), 'Http://example.com');
     assert.equal(stateApi.sanitizeUrl('javascript:alert(1)'), null);
+    assert.equal(stateApi.sanitizeUrl('JAVASCRIPT:alert(1)'), null);
     assert.equal(stateApi.sanitizeUrl('data:text/html,<script>'), null);
     assert.equal(stateApi.sanitizeUrl(null), null);
+
+    // formatApiErrorDetail handles strings, FastAPI 422 arrays, objects, and fallbacks
+    assert.equal(stateApi.formatApiErrorDetail('Search query must not be blank'), 'Search query must not be blank');
+    assert.equal(
+        stateApi.formatApiErrorDetail([
+            { loc: ['query', 'q'], msg: 'String should have at least 1 character' },
+            { loc: ['query', 'max_results'], msg: 'Input should be <= 100' },
+        ]),
+        'query.q: String should have at least 1 character; query.max_results: Input should be <= 100'
+    );
+    assert.equal(stateApi.formatApiErrorDetail({ message: 'Upstream failure' }), 'Upstream failure');
+    assert.equal(stateApi.formatApiErrorDetail(null, 'Fallback error'), 'Fallback error');
 });
 
 test('buildSearchParams covers all 17 canonical sources', () => {

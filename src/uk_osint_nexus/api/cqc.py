@@ -7,6 +7,7 @@ Authentication: None required
 import asyncio
 from datetime import date
 from typing import Any, Optional
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field
 
@@ -262,10 +263,11 @@ class CQCClient(BaseAPIClient):
 
     async def get_location(self, location_id: str) -> Optional[CQCLocation]:
         """Get detailed information about a specific location (single-flight cached)."""
+        encoded_id = quote(location_id, safe="")
 
         async def _load() -> Optional[CQCLocation]:
             try:
-                data = as_dict(await self.get(f"/locations/{location_id}"))
+                data = as_dict(await self.get(f"/locations/{encoded_id}"))
             except APIError as exc:
                 if exc.error_code == ErrorCode.NOT_FOUND:
                     return None
@@ -310,10 +312,11 @@ class CQCClient(BaseAPIClient):
 
     async def get_provider(self, provider_id: str) -> Optional[CQCProvider]:
         """Get detailed information about a specific provider (single-flight cached)."""
+        encoded_id = quote(provider_id, safe="")
 
         async def _load() -> Optional[CQCProvider]:
             try:
-                data = as_dict(await self.get(f"/providers/{provider_id}"))
+                data = as_dict(await self.get(f"/providers/{encoded_id}"))
             except APIError as exc:
                 if exc.error_code == ErrorCode.NOT_FOUND:
                     return None
@@ -324,7 +327,8 @@ class CQCClient(BaseAPIClient):
 
     async def get_provider_locations(self, provider_id: str) -> list[CQCLocation]:
         """Get up to 20 locations for a provider with bounded concurrency."""
-        data = as_dict(await self.get(f"/providers/{provider_id}"))
+        encoded_id = quote(provider_id, safe="")
+        data = as_dict(await self.get(f"/providers/{encoded_id}"))
         location_ids = [
             str(loc_id) for loc_id in as_list(data.get("locationIds"))[:20] if loc_id
         ]

@@ -54,8 +54,8 @@ jobs:
     name: TLA+ Formal Verification (TLC)
     runs-on: ubuntu-latest
     env:
-      TLA_VERSION: "1.8.0"
-      TLA_SHA256: "df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469"
+      TLA_VERSION: "1.7.4"
+      TLA_SHA256: "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
     steps:
       - uses: actions/checkout@v4
 
@@ -81,21 +81,35 @@ jobs:
           fi
           echo "${TLA_SHA256}  $JAR" | sha256sum -c -
 
-      - name: Verify Fixed specs PASS and Buggy specs FAIL in TLC
+      - name: Verify Fixed specs PASS and Buggy specs FAIL with exact invariant (rc=12)
         run: |
           JAR=~/.cache/tla/tla2tools.jar
           for spec in formal/tla/*.tla; do
             stem=$(basename "$spec" .tla)
             echo "=== Checking ${stem}_Fixed.cfg (must PASS) ==="
-            java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -workers auto -noGenerateSpecTE \
+            java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -cleanup -workers auto \
               -metadir "/tmp/tlc-${stem}-fixed" \
               -config "formal/tla/${stem}_Fixed.cfg" "$spec"
             for buggy in formal/tla/${stem}_Buggy*.cfg; do
-              echo "=== Checking $(basename "$buggy") (must FAIL) ==="
-              if java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -workers auto -noGenerateSpecTE \
+              expected_inv=$(sed -n 's/^\\\* EXPECTED_VIOLATED_INVARIANT:[[:space:]]*//p' "$buggy" | head -n 1)
+              if [ -z "$expected_inv" ]; then
+                echo "ERROR: Missing EXPECTED_VIOLATED_INVARIANT header in $(basename "$buggy")" >&2
+                exit 1
+              fi
+              echo "=== Checking $(basename "$buggy") (must FAIL rc=12 with ${expected_inv}) ==="
+              set +e
+              tlc_out=$(java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -cleanup -workers 1 \
                 -metadir "/tmp/tlc-$(basename "$buggy" .cfg)" \
-                -config "$buggy" "$spec"; then
-                echo "ERROR: Expected buggy config $(basename "$buggy") to fail TLC!" >&2
+                -config "$buggy" "$spec" 2>&1)
+              rc=$?
+              set -e
+              printf '%s\n' "$tlc_out"
+              if [ "$rc" -ne 12 ]; then
+                echo "ERROR: Expected TLC exit code 12 for $(basename "$buggy"), got ${rc}!" >&2
+                exit 1
+              fi
+              if ! printf '%s\n' "$tlc_out" | grep -Fq "Error: Invariant ${expected_inv} is violated."; then
+                echo "ERROR: Expected invariant ${expected_inv} violation in $(basename "$buggy")!" >&2
                 exit 1
               fi
             done
@@ -121,13 +135,14 @@ jobs:
 
       - name: Install elan and pinned Lean 4 toolchain
         run: |
-          if ! command -v lake >/dev/null 2>&1; then
+          if [ ! -x "$HOME/.elan/bin/lake" ] && ! command -v lake >/dev/null 2>&1; then
             curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
               | sh -s -- -y --default-toolchain "$(cat formal/lean/lean-toolchain)"
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      - name: Verify zero drift and build Lean 4 proofs
+      - name: Verify zero drift, build Lean 4 proofs, and audit axioms
         run: |
           python3 scripts/export_lean_tables.py --check
-          cd formal/lean && lake build
+          (cd formal/lean && lake build)
+          python3 scripts/check-architecture-ratchets.py --require-lean-axioms

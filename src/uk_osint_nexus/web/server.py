@@ -1,5 +1,6 @@
 """FastAPI server for UK OSINT Nexus web interface."""
 
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
@@ -35,9 +36,9 @@ def get_search() -> UnifiedSearch:
 async def close_search() -> None:
     """Close and release the shared search orchestrator cleanly."""
     global _search
-    if _search is not None:
-        await _search.close()
-        _search = None
+    search, _search = _search, None
+    if search is not None:
+        await search.close()
 
 
 @asynccontextmanager
@@ -58,6 +59,25 @@ app = FastAPI(
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 templates = Jinja2Templates(directory=TEMPLATES_DIR)
+
+
+def _require_non_blank_query(q: str) -> str:
+    """Strip query whitespace and reject blank queries with HTTP 400."""
+    q_clean = q.strip()
+    if not q_clean:
+        raise HTTPException(status_code=400, detail="Search query must not be blank")
+    return q_clean
+
+
+_COMPANY_NUMBER_PARAM_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9]{1,8}$")
+
+
+def _validate_company_number_param(company_number: str) -> str:
+    """Reject blank or path/query-injection payloads in ``company_number``."""
+    cleaned = company_number.strip()
+    if not _COMPANY_NUMBER_PARAM_RE.match(cleaned):
+        raise HTTPException(status_code=400, detail="Invalid company number")
+    return cleaned
 
 
 def _api_error_to_http_exception(exc: APIError) -> HTTPException:
@@ -226,11 +246,12 @@ async def api_search(
         }
     )
 
+    q_clean = _require_non_blank_query(q)
     if sources == DataSources.NONE:
         raise HTTPException(status_code=400, detail="At least one data source must be enabled")
 
     options = SearchOptions(sources=sources, max_results_per_source=max_results)
-    result = await get_search().search(q.strip(), options)
+    result = await get_search().search(q_clean, options)
     return JSONResponse(content=_serialize_search_result(result, correlate=correlate))
 
 
@@ -241,10 +262,11 @@ async def api_company(
     include_filings: bool = Query(False),
 ) -> JSONResponse:
     """Get detailed company information."""
+    cleaned_number = _validate_company_number_param(company_number)
     ch_client = get_search()._get_companies_house()
 
     try:
-        company = await ch_client.get_company(company_number)
+        company = await ch_client.get_company(cleaned_number)
     except APIError as exc:
         raise _api_error_to_http_exception(exc) from exc
 
@@ -252,7 +274,7 @@ async def api_company(
 
     if include_officers:
         try:
-            officers = await ch_client.get_company_officers(company_number)
+            officers = await ch_client.get_company_officers(cleaned_number)
             response["officers"] = [o.model_dump(mode="json") for o in officers]
         except APIError as exc:
             response["officers"] = []
@@ -261,7 +283,7 @@ async def api_company(
     if include_filings:
         try:
             filings = await ch_client.get_company_filing_history(
-                company_number, items_per_page=20
+                cleaned_number, items_per_page=20
             )
             response["filings"] = filings
         except APIError as exc:
@@ -293,15 +315,16 @@ async def api_legal(
     max_results: int = Query(20, ge=1, le=100),
 ) -> JSONResponse:
     """Search BAILII legal records."""
+    q_clean = _require_non_blank_query(q)
     bailii = get_search()._get_bailii()
     try:
-        cases = await bailii.search(q, court=court, max_results=max_results)
+        cases = await bailii.search(q_clean, court=court, max_results=max_results)
     except APIError as exc:
         raise _api_error_to_http_exception(exc) from exc
 
     return JSONResponse(
         content={
-            "query": q,
+            "query": q_clean,
             "court": court,
             "total": len(cases),
             "cases": [c.model_dump(mode="json") for c in cases],
@@ -366,6 +389,7 @@ async def api_export(
     max_results: int = Query(20, ge=1, le=100),
 ) -> JSONResponse:
     """Export search results in JSON, CSV, Markdown, or HTML inside a JSON envelope."""
+    q_clean = _require_non_blank_query(q)
     try:
         export_format = ExportFormat(format.lower())
     except ValueError as exc:
@@ -396,7 +420,7 @@ async def api_export(
         raise HTTPException(status_code=400, detail="At least one data source must be enabled")
 
     result = await get_search().search(
-        q.strip(),
+        q_clean,
         SearchOptions(sources=sources, max_results_per_source=max_results),
     )
     output = Exporter().export_search_result(result, export_format)

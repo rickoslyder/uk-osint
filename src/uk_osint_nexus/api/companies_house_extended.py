@@ -9,6 +9,7 @@ Additional endpoints for:
 
 from datetime import date
 from typing import Any, Optional
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field
 
@@ -126,8 +127,9 @@ class CompaniesHouseExtendedClient(CompaniesHouseClient):
         officer_id: str,
     ) -> Optional[DisqualifiedDirector]:
         """Get details of a specific disqualified officer (None on 404)."""
+        encoded_id = quote(officer_id, safe="")
         try:
-            data = as_dict(await self.get(f"/disqualified-officers/natural/{officer_id}"))
+            data = as_dict(await self.get(f"/disqualified-officers/natural/{encoded_id}"))
             return self._parse_disqualified_director(data) if data else None
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
@@ -185,6 +187,7 @@ class CompaniesHouseExtendedClient(CompaniesHouseClient):
     ) -> list[PersonWithSignificantControl]:
         """Get PSCs for a company."""
         normalized = normalize_company_number(company_number)
+        encoded = quote(normalized, safe="")
         params = {
             "items_per_page": items_per_page,
             "start_index": start_index,
@@ -192,7 +195,7 @@ class CompaniesHouseExtendedClient(CompaniesHouseClient):
         try:
             data = as_dict(
                 await self.get(
-                    f"/company/{normalized}/persons-with-significant-control",
+                    f"/company/{encoded}/persons-with-significant-control",
                     params=params,
                 )
             )
@@ -238,12 +241,13 @@ class CompaniesHouseExtendedClient(CompaniesHouseClient):
     ) -> list[CompanyCharge]:
         """Get charges (mortgages/security) for a company."""
         normalized = normalize_company_number(company_number)
+        encoded = quote(normalized, safe="")
         params = {
             "items_per_page": items_per_page,
             "start_index": start_index,
         }
         try:
-            data = as_dict(await self.get(f"/company/{normalized}/charges", params=params))
+            data = as_dict(await self.get(f"/company/{encoded}/charges", params=params))
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return []
@@ -284,8 +288,10 @@ class CompaniesHouseExtendedClient(CompaniesHouseClient):
 
     async def get_overseas_entity(self, oe_number: str) -> Optional[OverseasEntity]:
         """Get an overseas entity by number (None if not found or not an overseas entity)."""
+        normalized = normalize_company_number(oe_number)
+        encoded = quote(normalized, safe="")
         try:
-            data = as_dict(await self.get(f"/company/{oe_number}"))
+            data = as_dict(await self.get(f"/company/{encoded}"))
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return None

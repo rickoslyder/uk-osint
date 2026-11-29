@@ -331,7 +331,11 @@ class UnifiedSearch:
             result.source_outcomes.append(output.outcome)
             for bucket_name, items in output.buckets.items():
                 getattr(result, bucket_name).extend(items)
-            if output.outcome.status in (SourceStatus.ERROR, SourceStatus.TIMEOUT):
+            if output.outcome.status in (
+                SourceStatus.ERROR,
+                SourceStatus.TIMEOUT,
+                SourceStatus.SKIPPED_CIRCUIT_OPEN,
+            ):
                 failed_count += 1
                 if output.outcome.error:
                     result.errors[output.outcome.source.value] = output.outcome.error
@@ -339,6 +343,7 @@ class UnifiedSearch:
                 succeeded_count += 1
                 # Surface partial sub-call errors (e.g., officers failed while companies succeeded)
                 if output.outcome.error:
+                    failed_count += 1
                     result.errors[output.outcome.source.value] = output.outcome.error
 
         result.search_status = classify_search_status(
@@ -395,6 +400,7 @@ class UnifiedSearch:
                 timeout=timeout_seconds,
             )
         except asyncio.TimeoutError:
+            client.circuit_breaker.record_failure(ErrorCode.TIMEOUT)
             elapsed = int((time.monotonic() - started) * 1000)
             return _SourceRunOutput(
                 outcome=SourceOutcome(
@@ -408,11 +414,12 @@ class UnifiedSearch:
             )
         except APIError as exc:
             elapsed = int((time.monotonic() - started) * 1000)
-            status = (
-                SourceStatus.TIMEOUT
-                if exc.error_code == ErrorCode.TIMEOUT
-                else SourceStatus.ERROR
-            )
+            if exc.error_code == ErrorCode.TIMEOUT:
+                status = SourceStatus.TIMEOUT
+            elif exc.error_code == ErrorCode.CIRCUIT_OPEN:
+                status = SourceStatus.SKIPPED_CIRCUIT_OPEN
+            else:
+                status = SourceStatus.ERROR
             return _SourceRunOutput(
                 outcome=SourceOutcome(
                     source=spec.source_id,
@@ -472,17 +479,23 @@ class UnifiedSearch:
             assert isinstance(client, CompaniesHouseClient)
             buckets: dict[str, list[Any]] = {"companies": [], "officers": []}
             errors: list[str] = []
+            error_codes: list[ErrorCode] = []
             try:
                 buckets["companies"] = await client.search_companies(query, items_per_page=limit)
             except Exception as exc:
                 errors.append(f"companies: {exc}")
+                if isinstance(exc, APIError):
+                    error_codes.append(exc.error_code)
             if options.include_officers:
                 try:
                     buckets["officers"] = await client.search_officers(query, items_per_page=limit)
                 except Exception as exc:
                     errors.append(f"officers: {exc}")
+                    if isinstance(exc, APIError):
+                        error_codes.append(exc.error_code)
             if errors and not buckets["companies"] and not buckets["officers"]:
-                raise APIError("; ".join(errors), source=source_id.value)
+                code = error_codes[0] if error_codes else ErrorCode.UNKNOWN
+                raise APIError("; ".join(errors), error_code=code, source=source_id.value)
             return buckets, "; ".join(errors) if errors else None
 
         if source_id == SourceId.MOT_HISTORY:
@@ -509,10 +522,13 @@ class UnifiedSearch:
             assert isinstance(client, FCARegisterClient)
             fca_buckets: dict[str, list[Any]] = {"fca_firms": [], "fca_individuals": []}
             fca_errors: list[str] = []
+            fca_error_codes: list[ErrorCode] = []
             try:
                 fca_buckets["fca_firms"] = await client.search_firms(query, limit=limit)
             except Exception as exc:
                 fca_errors.append(f"firms: {exc}")
+                if isinstance(exc, APIError):
+                    fca_error_codes.append(exc.error_code)
             if options.include_officers:
                 try:
                     fca_buckets["fca_individuals"] = await client.search_individuals(
@@ -520,8 +536,11 @@ class UnifiedSearch:
                     )
                 except Exception as exc:
                     fca_errors.append(f"individuals: {exc}")
+                    if isinstance(exc, APIError):
+                        fca_error_codes.append(exc.error_code)
             if fca_errors and not fca_buckets["fca_firms"] and not fca_buckets["fca_individuals"]:
-                raise APIError("; ".join(fca_errors), source=source_id.value)
+                code = fca_error_codes[0] if fca_error_codes else ErrorCode.UNKNOWN
+                raise APIError("; ".join(fca_errors), error_code=code, source=source_id.value)
             return fca_buckets, "; ".join(fca_errors) if fca_errors else None
 
         if source_id == SourceId.DVLA_VEHICLE:

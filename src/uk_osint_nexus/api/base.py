@@ -140,9 +140,9 @@ class BaseAPIClient(ABC):
 
     async def close(self) -> None:
         """Close the HTTP client."""
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
 
     async def _send_with_resilience(
         self,
@@ -156,17 +156,19 @@ class BaseAPIClient(ABC):
         timeout: Optional[float] = None,
     ) -> httpx.Response:
         """Execute an HTTP request with circuit breaker, rate limiting, and bounded retries."""
-        if not self.circuit_breaker.allow_request():
+        allowed, is_probe = self.circuit_breaker.acquire()
+        if not allowed:
             raise APIError(
                 f"{self.source_name}: circuit breaker is open",
                 error_code=ErrorCode.CIRCUIT_OPEN,
                 source=self.source_name,
             )
 
-        client = await self._get_client()
         last_error: Optional[APIError] = None
+        settled = False
 
         try:
+            client = await self._get_client()
             for attempt in range(self.max_retries + 1):
                 await self.rate_limiter.acquire()
                 try:
@@ -196,6 +198,7 @@ class BaseAPIClient(ABC):
                         )
                         continue
                     self.circuit_breaker.record_failure(err.error_code)
+                    settled = True
                     raise err from exc
                 except httpx.RequestError as exc:
                     err = APIError(
@@ -214,6 +217,7 @@ class BaseAPIClient(ABC):
                         )
                         continue
                     self.circuit_breaker.record_failure(err.error_code)
+                    settled = True
                     raise err from exc
 
                 if response.status_code >= 400:
@@ -239,18 +243,21 @@ class BaseAPIClient(ABC):
                         )
                         continue
                     self.circuit_breaker.record_failure(code)
+                    settled = True
                     raise err
 
                 self.circuit_breaker.record_success()
+                settled = True
                 return response
-        except asyncio.CancelledError:
-            self.circuit_breaker.cancel_probe()
-            raise
 
-        # Defensive fallback (unreachable while loop executes >= 1 time)
-        assert last_error is not None
-        self.circuit_breaker.record_failure(last_error.error_code)
-        raise last_error
+            # Defensive fallback (unreachable while loop executes >= 1 time)
+            assert last_error is not None
+            self.circuit_breaker.record_failure(last_error.error_code)
+            settled = True
+            raise last_error
+        finally:
+            if is_probe and not settled:
+                self.circuit_breaker.cancel_probe()
 
     async def _request(
         self,

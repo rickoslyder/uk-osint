@@ -6,6 +6,7 @@ class OSINTApp {
         this.searchAbortController = null;
         this.modalAbortController = null;
         this.activeModalEl = null;
+        this._lastRenderedData = null;
         this.initializeElements();
         this.bindEvents();
         this.renderState();
@@ -160,7 +161,9 @@ class OSINTApp {
                 let detail = response.statusText || `HTTP ${response.status}`;
                 try {
                     const body = await response.json();
-                    if (body && body.detail) detail = body.detail;
+                    if (body && body.detail !== undefined) {
+                        detail = window.OSINTState.formatApiErrorDetail(body.detail, detail);
+                    }
                 } catch {
                     // Non-JSON error body
                 }
@@ -170,7 +173,7 @@ class OSINTApp {
             const settled = this.dispatch({ type: 'SEARCH_SUCCESS', requestId, data });
             if (settled.search.requestId === requestId) {
                 if (settled.search.phase === 'partial') {
-                    const failed = Object.keys(data.errors || {});
+                    const failed = Object.keys((data && data.errors) || {});
                     this.showNotification(
                         `Partial results — errors from: ${failed.join(', ')}`,
                         'warning'
@@ -210,12 +213,15 @@ class OSINTApp {
             this.errorBannerMsg.textContent = showError ? search.error : '';
         }
 
-        // Results panel
+        // Results panel (memoize by data reference so tab/modal clicks preserve scroll/DOM)
         const hasData = Boolean(search.data);
         const showResults = hasData && search.phase !== 'loading';
         this.resultsSection.classList.toggle('active', showResults);
-        if (showResults) {
+        if (!hasData) {
+            this._lastRenderedData = null;
+        } else if (showResults && search.data !== this._lastRenderedData) {
             this.renderSearchData(search.data);
+            this._lastRenderedData = search.data;
         }
 
         // Active tab
@@ -1069,7 +1075,16 @@ class OSINTApp {
             const url = `/api/company/${encodeURIComponent(companyNumber)}?include_officers=true&include_filings=true`;
             const response = await fetch(url, { signal: controller.signal });
             if (!response.ok) {
-                throw new Error(`Failed to load company (${response.status})`);
+                let detail = `Failed to load company (${response.status})`;
+                try {
+                    const body = await response.json();
+                    if (body && body.detail !== undefined) {
+                        detail = window.OSINTState.formatApiErrorDetail(body.detail, detail);
+                    }
+                } catch {
+                    // Non-JSON error body
+                }
+                throw new Error(detail);
             }
             const company = await response.json();
             this.dispatch({ type: 'MODAL_SUCCESS', requestId, company });
@@ -1219,7 +1234,18 @@ class OSINTApp {
                 { format, max_results: 20 }
             );
             const response = await fetch(`/api/export?${params.toString()}`);
-            if (!response.ok) throw new Error(`Export failed (${response.status})`);
+            if (!response.ok) {
+                let detail = `Export failed (${response.status})`;
+                try {
+                    const body = await response.json();
+                    if (body && body.detail !== undefined) {
+                        detail = window.OSINTState.formatApiErrorDetail(body.detail, detail);
+                    }
+                } catch {
+                    // Non-JSON error body
+                }
+                throw new Error(detail);
+            }
             const data = await response.json();
 
             const blob = new Blob([data.content], { type: 'text/plain;charset=utf-8' });

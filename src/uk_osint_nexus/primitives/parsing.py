@@ -233,16 +233,30 @@ def is_uk_company_number(value: str) -> bool:
     return bool(_UK_COMPANY_NUMBER_RE.match(compact))
 
 
+_SPARQL_ESCAPES: dict[str, str] = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "'": "\\'",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\b": "\\b",
+    "\f": "\\f",
+}
+
+
 def escape_sparql_literal(value: str) -> str:
     """Escape a string for safe inclusion inside double-quoted SPARQL string literals."""
-    return (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("'", "\\'")
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
+    parts: list[str] = []
+    for ch in value:
+        escaped = _SPARQL_ESCAPES.get(ch)
+        if escaped is not None:
+            parts.append(escaped)
+        elif ord(ch) < 0x20:
+            parts.append(f"\\u{ord(ch):04x}")
+        else:
+            parts.append(ch)
+    return "".join(parts)
 
 
 def split_person_name(query: str) -> tuple[str, Optional[str]]:

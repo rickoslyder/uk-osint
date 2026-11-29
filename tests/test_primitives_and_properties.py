@@ -139,18 +139,21 @@ def test_uk_validators_and_normalizers():
 
 def test_sparql_escaping_property():
     rng = random.Random(20261128)
-    alphabet = 'abcXYZ0123"\'\\\n\r\t ;{}()'
+    alphabet = 'abcXYZ0123"\'\\\n\r\t\b\f\x00\x07\x1f ;{}()'
     payloads = [
         'SW1A 1AA" || true || ?x = "',
         '\\"; DROP GRAPH <x>; #',
         "O'Reilly\nStreet\t1",
+        "".join(chr(code) for code in range(0x20)),
     ] + ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 30))) for _ in range(100)]
+
+    assert escape_sparql_literal("\b\f\x00\x01\x1f") == r"\b\f\u0000\u0001\u001f"
 
     for payload in payloads:
         escaped = escape_sparql_literal(payload)
-        assert "\n" not in escaped
-        assert "\r" not in escaped
-        assert "\t" not in escaped
+        assert all(ord(ch) >= 0x20 for ch in escaped), (
+            f"Unescaped C0 control char in {escaped!r} from {payload!r}"
+        )
         # Every double-quote in escaped output must be preceded by an odd number of backslashes
         i = 0
         while i < len(escaped):
@@ -261,27 +264,28 @@ def test_circuit_breaker_state_machine_and_http_policy():
     assert cb.state == CircuitState.OPEN
     assert cb.allow_request() is False
 
-    # After recovery timeout, enters HALF_OPEN and permits exactly 1 probe
+    # After recovery timeout, enters HALF_OPEN and permits exactly 1 probe via acquire()
     clock.advance(0.2)
     assert cb.state == CircuitState.HALF_OPEN
-    assert cb.allow_request() is True
-    assert cb.allow_request() is False  # Concurrent second caller blocked while probe in flight
+    assert cb.acquire() == (True, True)
+    assert cb.acquire() == (False, False)  # Concurrent second caller blocked while probe in flight
 
     # Cancelling probe releases slot cleanly back to OPEN (no deadlock!)
     cb.cancel_probe()
-    assert cb.allow_request() is True
+    assert cb.acquire() == (True, True)
 
     # Failed probe re-opens for another recovery window
     cb.record_failure(ErrorCode.SERVER_ERROR)
     assert cb.state == CircuitState.OPEN
-    assert cb.allow_request() is False
+    assert cb.acquire() == (False, False)
 
     # Next recovery probe succeeds -> resets to CLOSED
     clock.advance(10.0)
-    assert cb.allow_request() is True
+    assert cb.acquire() == (True, True)
     cb.record_success()
     assert cb.state == CircuitState.CLOSED
     assert cb.consecutive_failures == 0
+    assert cb.acquire() == (True, False)
 
     # HTTP classification & backoff
     assert classify_http_status(401) == ErrorCode.AUTH_ERROR
@@ -327,3 +331,44 @@ def test_canonical_source_registry_and_dispatch_table_exhaustiveness():
     assert classify_search_status(True, False, True) == SearchStatus.COMPLETE
     assert classify_search_status(True, False, False) == SearchStatus.EMPTY
     assert classify_search_status(False, False, False) == SearchStatus.EMPTY
+
+
+def test_architecture_ratchets_hardening(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = (
+        Path(__file__).resolve().parent.parent / "scripts" / "check-architecture-ratchets.py"
+    )
+    spec = importlib.util.spec_from_file_location("arch_ratchets", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. ImportFrom checks f"{base_mod}.{alias.name}" (catches `from urllib import request`)
+    sample_py = tmp_path / "sample.py"
+    sample_py.write_text("from urllib import request\nfrom httpx import AsyncClient as AC\nAC()\n")
+    collected = mod._collect_imports(sample_py)
+    assert "urllib.request" in collected
+    assert "httpx.AsyncClient" in collected
+
+    # 2. AST AsyncClient check catches aliased imports and attribute calls
+    assert mod._find_async_client_violations(sample_py) == [2, 3]
+    aliased_httpx = tmp_path / "aliased.py"
+    aliased_httpx.write_text("import httpx as h\nclient = h.AsyncClient()\n")
+    assert mod._find_async_client_violations(aliased_httpx) == [2]
+
+    # 3. Lean comment stripper handles nested /- ... -/ and rejects forbidden keywords in code
+    lean_text = (
+        "/- outer comment with sorry and axiom\n"
+        "   /- nested comment with native_decide -/\n"
+        "   still comment with unsafe implemented_by admit -/\n"
+        "-- line comment with sorry\n"
+        "theorem ok : True := by trivial\n"
+    )
+    stripped = mod._strip_lean_comments(lean_text)
+    assert mod.FORBIDDEN_LEAN_KEYWORDS.search(stripped) is None
+
+    for bad_kw in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by"):
+        bad_code = f"/- comment -/\ntheorem bad : True := by {bad_kw}\n"
+        assert mod.FORBIDDEN_LEAN_KEYWORDS.search(mod._strip_lean_comments(bad_code)) is not None

@@ -5,6 +5,7 @@ API Documentation: https://www.contractsfinder.service.gov.uk/apidocumentation
 
 from datetime import datetime
 from typing import Any, Optional
+from urllib.parse import quote
 
 from ..models.entities import Contract
 from ..primitives.parsing import as_dict, as_list, parse_datetime, parse_float
@@ -101,7 +102,7 @@ class ContractsFinderClient(BaseAPIClient):
             cpv_codes=cpv_codes,
             region=notice.get("region"),
             notice_type=notice.get("type"),
-            url=f"https://www.contractsfinder.service.gov.uk/Notice/{notice_id}",
+            url=f"https://www.contractsfinder.service.gov.uk/Notice/{quote(notice_id, safe='')}",
             raw_data={"notice": notice, "release": release},
         )
 
@@ -220,8 +221,9 @@ class ContractsFinderClient(BaseAPIClient):
 
     async def get_contract(self, notice_id: str) -> Optional[Contract]:
         """Get a specific contract by notice ID (None on 404)."""
+        encoded_id = quote(notice_id, safe="")
         try:
-            data = as_dict(await self.get(f"/Published/OCDS/Record/{notice_id}"))
+            data = as_dict(await self.get(f"/Published/OCDS/Record/{encoded_id}"))
         except APIError as exc:
             if exc.error_code == ErrorCode.NOT_FOUND:
                 return None

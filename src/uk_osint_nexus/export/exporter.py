@@ -28,12 +28,28 @@ def _esc(value: object) -> str:
     return html_escape(str(value), quote=True)
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value: object) -> str:
+    """Prefix values that could trigger spreadsheet formula execution with a single quote."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return ""
+    stripped = text.lstrip()
+    if text[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in _CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
+
 def _safe_http_url(url: Optional[str]) -> Optional[str]:
-    """Allow only http(s) URLs in exported HTML hyperlinks."""
+    """Allow only http(s) URLs in exported HTML hyperlinks (case-insensitive scheme)."""
     if not url:
         return None
     stripped = url.strip()
-    if stripped.startswith(("https://", "http://")):
+    if stripped.lower().startswith(("https://", "http://")):
         return stripped
     return None
 
@@ -129,8 +145,8 @@ class Exporter:
             if not rows:
                 return
             output.write(f"=== {title} ===\n")
-            writer.writerow(headers)
-            writer.writerows(rows)
+            writer.writerow([_csv_safe(h) for h in headers])
+            writer.writerows([[_csv_safe(cell) for cell in row] for row in rows])
             output.write("\n")
 
         write_section(
@@ -384,7 +400,9 @@ class Exporter:
             lines.append("| " + " | ".join(headers) + " |")
             lines.append("|" + "|".join("-" * (len(h) + 2) for h in headers) + "|")
             for row in rows:
-                safe_cells = [cell.replace("|", "\\|").replace("\n", " ") for cell in row]
+                safe_cells = [
+                    cell.replace("|", "\\|").replace("\r", " ").replace("\n", " ") for cell in row
+                ]
                 lines.append("| " + " | ".join(safe_cells) + " |")
             lines.append("")
 
@@ -529,6 +547,20 @@ class Exporter:
                     d.reason or "-",
                 ]
                 for d in result.disqualified_directors
+            ],
+        )
+        add_table(
+            "Persons with Significant Control (PSC)",
+            ["Company", "Name", "Kind", "Notified", "Nature of Control"],
+            [
+                [
+                    p.company_number,
+                    p.name,
+                    p.kind,
+                    str(p.notified_on or "-"),
+                    ", ".join(p.natures_of_control) or "-",
+                ]
+                for p in result.psc_records
             ],
         )
         add_table(
@@ -760,6 +792,60 @@ class Exporter:
             ],
         )
         add_html_table(
+            "FCA Firms",
+            ["FRN", "Name", "Status", "Type", "Company"],
+            [
+                [
+                    f"<td>{_esc(f.firm_reference_number)}</td>",
+                    f"<td>{_esc(f.firm_name)}</td>",
+                    f"<td>{_esc(f.status or '-')}</td>",
+                    f"<td>{_esc(f.firm_type or '-')}</td>",
+                    f"<td>{_esc(f.company_number or '-')}</td>",
+                ]
+                for f in result.fca_firms
+            ],
+        )
+        add_html_table(
+            "FCA Individuals",
+            ["IRN", "Name", "Status", "Firm"],
+            [
+                [
+                    f"<td>{_esc(ind.individual_reference_number)}</td>",
+                    f"<td>{_esc(ind.name)}</td>",
+                    f"<td>{_esc(ind.status or '-')}</td>",
+                    f"<td>{_esc(ind.firm_name or '-')}</td>",
+                ]
+                for ind in result.fca_individuals
+            ],
+        )
+        add_html_table(
+            "Political Donations",
+            ["Donor", "Recipient", "Amount", "Type", "Date"],
+            [
+                [
+                    f"<td>{_esc(d.donor_name)}</td>",
+                    f"<td>{_esc(d.recipient_name)}</td>",
+                    f"<td>{_esc(f'£{d.amount:,.0f}')}</td>",
+                    f"<td>{_esc(d.donation_type or '-')}</td>",
+                    f"<td>{_esc(d.accepted_date or d.received_date or '-')}</td>",
+                ]
+                for d in result.donations
+            ],
+        )
+        add_html_table(
+            "Crimes",
+            ["Category", "Street", "Month", "Outcome"],
+            [
+                [
+                    f"<td>{_esc(cr.category)}</td>",
+                    f"<td>{_esc(cr.street_name or '-')}</td>",
+                    f"<td>{_esc(cr.month)}</td>",
+                    f"<td>{_esc(cr.outcome_status or '-')}</td>",
+                ]
+                for cr in result.crimes
+            ],
+        )
+        add_html_table(
             "Sanctioned Entities",
             ["Name", "Type", "Regime", "Nationality"],
             [
@@ -786,6 +872,61 @@ class Exporter:
             ],
         )
         add_html_table(
+            "Disqualified Directors",
+            ["Name", "From", "Until", "Reason", "Companies"],
+            [
+                [
+                    f"<td>{_esc(d.name)}</td>",
+                    f"<td>{_esc(d.disqualified_from or '-')}</td>",
+                    f"<td>{_esc(d.disqualified_until or '-')}</td>",
+                    f"<td>{_esc(d.reason or '-')}</td>",
+                    f"<td>{_esc(', '.join(d.company_names) or '-')}</td>",
+                ]
+                for d in result.disqualified_directors
+            ],
+        )
+        add_html_table(
+            "Persons with Significant Control (PSC)",
+            ["Company", "Name", "Kind", "Notified", "Nature of Control"],
+            [
+                [
+                    f"<td>{_esc(p.company_number)}</td>",
+                    f"<td>{_esc(p.name)}</td>",
+                    f"<td>{_esc(p.kind)}</td>",
+                    f"<td>{_esc(p.notified_on or '-')}</td>",
+                    f"<td>{_esc(', '.join(p.natures_of_control) or '-')}</td>",
+                ]
+                for p in result.psc_records
+            ],
+        )
+        add_html_table(
+            "Property Transactions",
+            ["Address", "Price", "Type", "Tenure", "Date"],
+            [
+                [
+                    f"<td>{_esc(tx.full_address or '-')}</td>",
+                    f"<td>{_esc(f'£{tx.price:,}')}</td>",
+                    f"<td>{_esc(tx.property_type_name or '-')}</td>",
+                    f"<td>{_esc(tx.tenure_name or '-')}</td>",
+                    f"<td>{_esc(tx.transaction_date or '-')}</td>",
+                ]
+                for tx in result.property_transactions
+            ],
+        )
+        add_html_table(
+            "Food Establishments",
+            ["Name", "Rating", "Postcode", "Inspected"],
+            [
+                [
+                    f"<td>{_esc(e.business_name)}</td>",
+                    f"<td>{_esc(e.rating_value or '-')}</td>",
+                    f"<td>{_esc(e.postcode or '-')}</td>",
+                    f"<td>{_esc(e.rating_date or '-')}</td>",
+                ]
+                for e in result.food_establishments
+            ],
+        )
+        add_html_table(
             "Gazette Notices",
             ["Title", "Type", "Published"],
             [
@@ -795,6 +936,20 @@ class Exporter:
                     f"<td>{_esc(g.publication_date or '-')}</td>",
                 ]
                 for g in result.gazette_notices
+            ],
+        )
+        add_html_table(
+            "CQC Locations",
+            ["Name", "Provider", "Rating", "Postcode", "Report Date"],
+            [
+                [
+                    f"<td>{_esc(loc.name)}</td>",
+                    f"<td>{_esc(loc.provider_name or '-')}</td>",
+                    f"<td>{_esc(loc.overall_rating or '-')}</td>",
+                    f"<td>{_esc(loc.postcode or '-')}</td>",
+                    f"<td>{_esc(loc.report_date or '-')}</td>",
+                ]
+                for loc in result.cqc_locations
             ],
         )
 
