@@ -1,0 +1,2 @@
+import OsintProofs.GeneratedTables
+import OsintProofs.Theorems

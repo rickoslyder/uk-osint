@@ -1,21 +1,15 @@
 """MOT History API client.
 
 API Documentation: https://dvsa.github.io/mot-history-api-documentation/
-Rate Limit: Varies by plan (default reasonable limits)
 Authentication: API key via x-api-key header
-
-FREE endpoints used:
-- /trade/vehicles/mot-tests - Get MOT history by registration
-
-Note: This API requires registration at
-https://www.smartsurvey.co.uk/s/MOT_History_TradeAPI_Access_and_Support/
 """
 
-from datetime import date
-from typing import Optional
+from typing import Any, Optional
 
 from ..models.entities import Vehicle
-from .base import BaseAPIClient
+from ..primitives.parsing import as_list, normalize_registration, parse_date, parse_int
+from ..primitives.resilience import ErrorCode
+from .base import APIError, BaseAPIClient
 
 
 class MOTHistoryClient(BaseAPIClient):
@@ -23,13 +17,14 @@ class MOTHistoryClient(BaseAPIClient):
 
     BASE_URL = "https://beta.check-mot.service.gov.uk"
 
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, **kwargs: Any):
+        self._api_key = api_key
         super().__init__(
             base_url=self.BASE_URL,
-            api_key=None,  # Don't use Basic auth
-            rate_limit=1.0,  # Conservative rate limit
+            api_key=None,
+            rate_limit=kwargs.pop("rate_limit", 1.0),
+            **kwargs,
         )
-        self._api_key = api_key
 
     def _get_headers(self) -> dict[str, str]:
         """Get headers with x-api-key authentication."""
@@ -45,145 +40,98 @@ class MOTHistoryClient(BaseAPIClient):
     def source_name(self) -> str:
         return "mot_history"
 
-    def _parse_date(self, date_str: Optional[str]) -> Optional[date]:
-        """Parse date string to date object."""
-        if not date_str:
-            return None
-        try:
-            # MOT API uses various date formats
-            if "." in date_str:
-                # Format: 2024.01.15
-                return date.fromisoformat(date_str.replace(".", "-"))
-            elif "T" in date_str:
-                # ISO format with time
-                return date.fromisoformat(date_str.split("T")[0])
-            else:
-                return date.fromisoformat(date_str)
-        except ValueError:
-            return None
-
-    def _parse_vehicle(self, data: dict) -> Vehicle:
+    def _parse_vehicle(self, data: dict[str, Any]) -> Vehicle:
         """Parse vehicle data from MOT API response."""
-        # Extract MOT history
-        mot_history = []
-        for test in data.get("motTests", []):
-            mot_record = {
-                "test_date": test.get("completedDate"),
-                "expiry_date": test.get("expiryDate"),
-                "odometer_value": test.get("odometerValue"),
-                "odometer_unit": test.get("odometerUnit"),
-                "test_result": test.get("testResult"),
-                "mot_test_number": test.get("motTestNumber"),
-                "defects": [],
-            }
+        mot_history: list[dict[str, Any]] = []
+        for test in as_list(data.get("motTests")):
+            if not isinstance(test, dict):
+                continue
+            defects_raw = as_list(test.get("defects")) or as_list(test.get("rfrAndComments"))
+            defects = [
+                {
+                    "type": d.get("type"),
+                    "text": d.get("text"),
+                    "dangerous": bool(d.get("dangerous", False)),
+                }
+                for d in defects_raw
+                if isinstance(d, dict)
+            ]
+            mot_history.append(
+                {
+                    "test_date": test.get("completedDate"),
+                    "expiry_date": test.get("expiryDate"),
+                    "odometer_value": test.get("odometerValue"),
+                    "odometer_unit": test.get("odometerUnit"),
+                    "test_result": test.get("testResult"),
+                    "mot_test_number": test.get("motTestNumber"),
+                    "defects": defects,
+                }
+            )
 
-            # Parse defects (renamed from 'rfrAndComments' in newer API versions)
-            defects = test.get("defects", []) or test.get("rfrAndComments", [])
-            for defect in defects:
-                mot_record["defects"].append(
-                    {
-                        "type": defect.get("type"),
-                        "text": defect.get("text"),
-                        "dangerous": defect.get("dangerous", False),
-                    }
-                )
-
-            mot_history.append(mot_record)
-
-        # Determine current MOT status from most recent test
-        mot_status = None
+        mot_status: Optional[str] = None
         mot_expiry = None
         if mot_history:
             latest = mot_history[0]
             mot_status = latest.get("test_result")
-            mot_expiry = self._parse_date(latest.get("expiry_date"))
+            mot_expiry = parse_date(latest.get("expiry_date"))
 
         return Vehicle(
             source=self.source_name,
-            registration_number=data.get("registration", "").upper(),
+            registration_number=str(data.get("registration") or "").upper(),
             make=data.get("make"),
             model=data.get("model"),
             colour=data.get("primaryColour"),
             fuel_type=data.get("fuelType"),
-            year_of_manufacture=int(data["manufactureYear"])
-            if data.get("manufactureYear")
-            else None,
-            date_of_first_registration=self._parse_date(data.get("firstUsedDate")),
+            year_of_manufacture=parse_int(data.get("manufactureYear")),
+            date_of_first_registration=parse_date(data.get("firstUsedDate")),
             mot_status=mot_status,
             mot_expiry_date=mot_expiry,
             mot_history=mot_history,
             raw_data=data,
         )
 
-    async def search(self, query: str, **kwargs) -> list[Vehicle]:
+    async def search(self, query: str, **kwargs: Any) -> list[Vehicle]:
         """Search by vehicle registration number."""
         return await self.get_vehicle_mot_history(query)
 
     async def get_vehicle_mot_history(self, registration: str) -> list[Vehicle]:
-        """Get MOT history for a vehicle by registration number.
-
-        Args:
-            registration: UK vehicle registration number (e.g., 'AB12CDE')
-
-        Returns:
-            List containing the vehicle with MOT history (single item)
-        """
-        # Normalize registration - remove spaces, uppercase
-        registration = registration.replace(" ", "").upper()
-
+        """Get MOT history for a vehicle by registration number (empty list on 404)."""
+        clean_reg = normalize_registration(registration)
         try:
-            data = await self.get(f"/trade/vehicles/mot-tests?registration={registration}")
+            data = await self.get(
+                "/trade/vehicles/mot-tests",
+                params={"registration": clean_reg},
+            )
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            # API returns a list of vehicles (usually 1)
-            vehicles = []
-            if isinstance(data, list):
-                for item in data:
-                    vehicles.append(self._parse_vehicle(item))
-            elif isinstance(data, dict):
-                vehicles.append(self._parse_vehicle(data))
-
-            return vehicles
-        except Exception:
-            # Return empty list if vehicle not found
-            return []
+        if isinstance(data, list):
+            return [self._parse_vehicle(item) for item in data if isinstance(item, dict)]
+        if isinstance(data, dict) and data:
+            return [self._parse_vehicle(data)]
+        return []
 
     async def get_mot_history_by_vin(self, vin: str) -> list[Vehicle]:
-        """Get MOT history by Vehicle Identification Number (VIN).
-
-        Args:
-            vin: 17-character Vehicle Identification Number
-
-        Returns:
-            List containing the vehicle with MOT history
-        """
-        # Normalize VIN - uppercase, no spaces
-        vin = vin.replace(" ", "").upper()
-
+        """Get MOT history by Vehicle Identification Number (VIN)."""
+        clean_vin = normalize_registration(vin)
         try:
-            data = await self.get(f"/trade/vehicles/mot-tests?vin={vin}")
+            data = await self.get("/trade/vehicles/mot-tests", params={"vin": clean_vin})
+        except APIError as exc:
+            if exc.error_code == ErrorCode.NOT_FOUND:
+                return []
+            raise
 
-            vehicles = []
-            if isinstance(data, list):
-                for item in data:
-                    vehicles.append(self._parse_vehicle(item))
-            elif isinstance(data, dict):
-                vehicles.append(self._parse_vehicle(data))
+        if isinstance(data, list):
+            return [self._parse_vehicle(item) for item in data if isinstance(item, dict)]
+        if isinstance(data, dict) and data:
+            return [self._parse_vehicle(data)]
+        return []
 
-            return vehicles
-        except Exception:
-            return []
-
-    async def check_mot_status(self, registration: str) -> dict:
-        """Quick check of current MOT status for a vehicle.
-
-        Args:
-            registration: UK vehicle registration number
-
-        Returns:
-            Dict with status information
-        """
+    async def check_mot_status(self, registration: str) -> dict[str, Any]:
+        """Quick check of current MOT status for a vehicle."""
         vehicles = await self.get_vehicle_mot_history(registration)
-
         if not vehicles:
             return {
                 "registration": registration.upper(),
@@ -191,7 +139,6 @@ class MOTHistoryClient(BaseAPIClient):
                 "mot_status": "unknown",
                 "message": "Vehicle not found in MOT database",
             }
-
         vehicle = vehicles[0]
         return {
             "registration": vehicle.registration_number,

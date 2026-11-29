@@ -1,175 +1,164 @@
 """Care Quality Commission (CQC) API client.
 
 API Documentation: https://www.cqc.org.uk/about-us/transparency/using-cqc-data
-Rate Limit: Not defined, be reasonable
 Authentication: None required
-
-Endpoints used:
-- /locations - Search care locations
-- /providers - Search care providers
-- /reports - Inspection reports
-
-Coverage:
-- All registered health and social care providers in England
-- Hospitals, care homes, GP surgeries, dental practices
-- Inspection ratings (Outstanding, Good, Requires Improvement, Inadequate)
-- Detailed inspection reports
 """
 
-from datetime import date, datetime
-from typing import Optional
+import asyncio
+from datetime import date
+from typing import Any, Optional
+from urllib.parse import quote
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .base import BaseAPIClient
+from ..primitives.cache import SingleFlightCache
+from ..primitives.parsing import as_dict, as_list, parse_date, parse_float, parse_int
+from ..primitives.resilience import ErrorCode
+from .base import APIError, BaseAPIClient
 
 
 class CQCLocation(BaseModel):
     """A CQC registered care location."""
 
     source: str = "cqc"
-
-    # Location identification
     location_id: str
     name: str
     provider_id: Optional[str] = None
     provider_name: Optional[str] = None
-
-    # Type
-    location_type: Optional[str] = None  # 'Social Care Org', 'NHS Healthcare', etc.
+    location_type: Optional[str] = None
     primary_inspection_category: Optional[str] = None
-    specialisms: list[str] = []
-    service_types: list[str] = []
-
-    # Address
+    specialisms: list[str] = Field(default_factory=list)
+    service_types: list[str] = Field(default_factory=list)
     address_line_1: Optional[str] = None
     address_line_2: Optional[str] = None
     town: Optional[str] = None
     county: Optional[str] = None
     region: Optional[str] = None
     postcode: Optional[str] = None
-
-    # Contact
     phone_number: Optional[str] = None
     website: Optional[str] = None
-
-    # Location
     latitude: Optional[float] = None
     longitude: Optional[float] = None
-
-    # Registration
     registration_status: Optional[str] = None
     registration_date: Optional[date] = None
     deregistration_date: Optional[date] = None
-
-    # Overall rating
-    overall_rating: Optional[str] = None  # 'Outstanding', 'Good', 'Requires improvement', 'Inadequate'
+    overall_rating: Optional[str] = None
     report_date: Optional[date] = None
     report_link: Optional[str] = None
-
-    # Key question ratings
     safe_rating: Optional[str] = None
     effective_rating: Optional[str] = None
     caring_rating: Optional[str] = None
     responsive_rating: Optional[str] = None
     well_led_rating: Optional[str] = None
-
-    # Capacity (for care homes)
     number_of_beds: Optional[int] = None
-
-    raw_data: Optional[dict] = None
+    raw_data: Optional[dict[str, Any]] = None
 
 
 class CQCProvider(BaseModel):
     """A CQC registered care provider (organisation)."""
 
     source: str = "cqc"
-
-    # Provider identification
     provider_id: str
     name: str
     organisation_type: Optional[str] = None
-
-    # Contact
     main_phone_number: Optional[str] = None
     website: Optional[str] = None
-
-    # Address
     postal_address_line_1: Optional[str] = None
     postal_address_line_2: Optional[str] = None
     postal_address_town: Optional[str] = None
     postal_address_county: Optional[str] = None
     postal_address_postcode: Optional[str] = None
-
-    # Registration
     registration_status: Optional[str] = None
     registration_date: Optional[date] = None
-
-    # Linked locations
     number_of_locations: int = 0
-
-    raw_data: Optional[dict] = None
+    raw_data: Optional[dict[str, Any]] = None
 
 
 class CQCClient(BaseAPIClient):
     """Client for the Care Quality Commission API."""
 
     BASE_URL = "https://api.cqc.org.uk/public/v1"
+    RATING_LEVELS: tuple[str, ...] = (
+        "Outstanding",
+        "Good",
+        "Requires improvement",
+        "Inadequate",
+    )
+    _DETAIL_CONCURRENCY = 5
 
-    RATING_LEVELS = ["Outstanding", "Good", "Requires improvement", "Inadequate"]
-
-    def __init__(self):
+    def __init__(self, **kwargs: Any):
         super().__init__(
             base_url=self.BASE_URL,
             api_key=None,
-            rate_limit=1.0,
+            rate_limit=kwargs.pop("rate_limit", 4.0),
+            **kwargs,
+        )
+        self._location_cache: SingleFlightCache[str, Optional[CQCLocation]] = SingleFlightCache(
+            ttl_seconds=3600.0,
+            max_entries=512,
+            clock=self._clock,
+        )
+        self._provider_cache: SingleFlightCache[str, Optional[CQCProvider]] = SingleFlightCache(
+            ttl_seconds=3600.0,
+            max_entries=512,
+            clock=self._clock,
         )
 
     @property
     def source_name(self) -> str:
         return "cqc"
 
-    def _parse_date(self, date_str: Optional[str]) -> Optional[date]:
-        """Parse date string."""
-        if not date_str:
-            return None
-        try:
-            if "T" in date_str:
-                date_str = date_str.split("T")[0]
-            return date.fromisoformat(date_str)
-        except ValueError:
-            return None
+    def _parse_location(self, data: dict[str, Any]) -> CQCLocation:
+        """Parse location from API response (safe on null ratings)."""
+        current_ratings = as_dict(data.get("currentRatings"))
+        overall = as_dict(current_ratings.get("overall"))
 
-    def _parse_location(self, data: dict) -> CQCLocation:
-        """Parse location from API response."""
-        # Extract ratings
-        current_ratings = data.get("currentRatings", {})
-        overall = current_ratings.get("overall", {})
+        key_questions: dict[str, Optional[str]] = {}
+        for kq in as_list(current_ratings.get("keyQuestionRatings")):
+            if not isinstance(kq, dict):
+                continue
+            name = str(kq.get("name") or "").lower().replace(" ", "_")
+            if name:
+                raw_rating = kq.get("rating")
+                key_questions[name] = str(raw_rating) if raw_rating is not None else None
 
-        # Key question ratings
-        key_questions = {}
-        for kq in current_ratings.get("keyQuestionRatings", []):
-            name = kq.get("name", "").lower().replace(" ", "_")
-            key_questions[name] = kq.get("rating")
+        if not key_questions:
+            for area in as_list(data.get("inspectionAreas")):
+                if not isinstance(area, dict):
+                    continue
+                for rating in as_list(area.get("ratings")):
+                    if not isinstance(rating, dict):
+                        continue
+                    qkey = str(rating.get("questionKey") or "").lower()
+                    if qkey:
+                        raw_rating = rating.get("rating")
+                        key_questions[qkey] = str(raw_rating) if raw_rating is not None else None
 
-        # Get inspection area ratings if no key questions
-        if not key_questions and "inspectionAreas" in data:
-            for area in data.get("inspectionAreas", []):
-                for rating in area.get("ratings", []):
-                    name = rating.get("questionKey", "").lower()
-                    if name:
-                        key_questions[name] = rating.get("rating")
+        specialisms = [
+            str(s.get("name") if isinstance(s, dict) else s)
+            for s in as_list(data.get("specialisms"))
+            if s
+        ]
+        service_types = [
+            str(s["name"])
+            for s in as_list(data.get("regulatedActivities"))
+            if isinstance(s, dict) and s.get("name")
+        ]
+
+        overall_rating = overall.get("rating")
+        report_date_raw = overall.get("reportDate")
+        report_link = overall.get("reportLinkId")
 
         return CQCLocation(
             source=self.source_name,
-            location_id=data.get("locationId", ""),
-            name=data.get("name", ""),
+            location_id=str(data.get("locationId") or ""),
+            name=str(data.get("name") or ""),
             provider_id=data.get("providerId"),
             provider_name=data.get("providerName"),
             location_type=data.get("type"),
             primary_inspection_category=data.get("primaryInspectionCategoryName"),
-            specialisms=data.get("specialisms", []),
-            service_types=[s.get("name") for s in data.get("regulatedActivities", []) if s.get("name")],
+            specialisms=specialisms,
+            service_types=service_types,
             address_line_1=data.get("postalAddressLine1"),
             address_line_2=data.get("postalAddressLine2"),
             town=data.get("postalAddressTownCity"),
@@ -178,29 +167,37 @@ class CQCClient(BaseAPIClient):
             postcode=data.get("postalCode"),
             phone_number=data.get("mainPhoneNumber"),
             website=data.get("website"),
-            latitude=data.get("latitude"),
-            longitude=data.get("longitude"),
+            latitude=parse_float(data.get("latitude")),
+            longitude=parse_float(data.get("longitude")),
             registration_status=data.get("registrationStatus"),
-            registration_date=self._parse_date(data.get("registrationDate")),
-            deregistration_date=self._parse_date(data.get("deregistrationDate")),
-            overall_rating=overall.get("rating"),
-            report_date=self._parse_date(overall.get("reportDate")),
-            report_link=overall.get("reportLinkId"),
+            registration_date=parse_date(data.get("registrationDate")),
+            deregistration_date=parse_date(data.get("deregistrationDate")),
+            overall_rating=str(overall_rating) if overall_rating is not None else None,
+            report_date=parse_date(str(report_date_raw)) if report_date_raw else None,
+            report_link=str(report_link) if report_link is not None else None,
             safe_rating=key_questions.get("safe"),
             effective_rating=key_questions.get("effective"),
             caring_rating=key_questions.get("caring"),
             responsive_rating=key_questions.get("responsive"),
             well_led_rating=key_questions.get("well_led") or key_questions.get("well-led"),
-            number_of_beds=data.get("numberOfBeds"),
+            number_of_beds=parse_int(data.get("numberOfBeds")),
             raw_data=data,
         )
 
-    def _parse_provider(self, data: dict) -> CQCProvider:
+    def _parse_provider(self, data: dict[str, Any]) -> CQCProvider:
         """Parse provider from API response."""
+        raw_loc_ids = data.get("locationIds")
+        if isinstance(raw_loc_ids, int):
+            num_locations = raw_loc_ids
+        elif isinstance(raw_loc_ids, list):
+            num_locations = len(raw_loc_ids)
+        else:
+            num_locations = 0
+
         return CQCProvider(
             source=self.source_name,
-            provider_id=data.get("providerId", ""),
-            name=data.get("name", ""),
+            provider_id=str(data.get("providerId") or ""),
+            name=str(data.get("name") or ""),
             organisation_type=data.get("organisationType"),
             main_phone_number=data.get("mainPhoneNumber"),
             website=data.get("website"),
@@ -210,12 +207,12 @@ class CQCClient(BaseAPIClient):
             postal_address_county=data.get("postalAddressCounty"),
             postal_address_postcode=data.get("postalCode"),
             registration_status=data.get("registrationStatus"),
-            registration_date=self._parse_date(data.get("registrationDate")),
-            number_of_locations=data.get("locationIds", 0) if isinstance(data.get("locationIds"), int) else len(data.get("locationIds", [])),
+            registration_date=parse_date(data.get("registrationDate")),
+            number_of_locations=num_locations,
             raw_data=data,
         )
 
-    async def search(self, query: str, **kwargs) -> list[CQCLocation]:
+    async def search(self, query: str, **kwargs: Any) -> list[CQCLocation]:
         """Search locations by name."""
         return await self.search_locations(name=query, **kwargs)
 
@@ -228,68 +225,56 @@ class CQCClient(BaseAPIClient):
         page: int = 1,
         per_page: int = 20,
     ) -> list[CQCLocation]:
-        """Search CQC registered locations.
+        """Search CQC registered locations with bounded concurrent detail enrichment."""
+        params: dict[str, Any] = {
+            "page": page,
+            "perPage": per_page,
+        }
+        if name:
+            params["partnerCode"] = "CQC"
+            params["q"] = name
+        if postcode:
+            params["postalCode"] = postcode.replace(" ", "").upper()
+        if overall_rating:
+            params["overallRating"] = overall_rating
+        if location_type:
+            params["locationType"] = location_type
 
-        Args:
-            name: Location name
-            postcode: Postcode to search
-            overall_rating: Filter by rating
-            location_type: Filter by type
-            page: Page number
-            per_page: Results per page
+        data = as_dict(await self.get("/locations", params=params))
+        raw_items = [item for item in as_list(data.get("locations")) if isinstance(item, dict)]
 
-        Returns:
-            List of CQCLocation objects
-        """
-        try:
-            params = {
-                "page": page,
-                "perPage": per_page,
-            }
+        semaphore = asyncio.Semaphore(self._DETAIL_CONCURRENCY)
 
-            if name:
-                params["partnerCode"] = "CQC"  # Required for name search
-                params["q"] = name
-            if postcode:
-                params["postalCode"] = postcode.replace(" ", "").upper()
-            if overall_rating:
-                params["overallRating"] = overall_rating
-            if location_type:
-                params["locationType"] = location_type
+        async def _enrich(item: dict[str, Any]) -> CQCLocation:
+            loc_id = item.get("locationId")
+            if isinstance(loc_id, str) and loc_id:
+                async with semaphore:
+                    try:
+                        detail = await self.get_location(loc_id)
+                        if detail is not None:
+                            return detail
+                    except APIError:
+                        pass
+            return self._parse_location(item)
 
-            data = await self.get("/locations", params=params)
-
-            locations = []
-            for item in data.get("locations", []):
-                # Get full location details
-                location_detail = await self.get_location(item.get("locationId"))
-                if location_detail:
-                    locations.append(location_detail)
-                else:
-                    # Fallback to basic info
-                    locations.append(self._parse_location(item))
-
-            return locations
-
-        except Exception as e:
-            import sys
-            print(f"[CQC] Location search error: {str(e)[:100]}", file=sys.stderr)
+        if not raw_items:
             return []
+        return list(await asyncio.gather(*(_enrich(item) for item in raw_items)))
 
     async def get_location(self, location_id: str) -> Optional[CQCLocation]:
-        """Get detailed information about a specific location.
+        """Get detailed information about a specific location (single-flight cached)."""
+        encoded_id = quote(location_id, safe="")
 
-        Args:
-            location_id: The CQC location ID
+        async def _load() -> Optional[CQCLocation]:
+            try:
+                data = as_dict(await self.get(f"/locations/{encoded_id}"))
+            except APIError as exc:
+                if exc.error_code == ErrorCode.NOT_FOUND:
+                    return None
+                raise
+            return self._parse_location(data) if data else None
 
-        Returns:
-            CQCLocation or None
-        """
-        try:
-            data = await self.get(f"/locations/{location_id}")
-            return self._parse_location(data)
-        except Exception:
-            return None
+        return await self._location_cache.get_or_load(location_id, _load)
 
     async def search_providers(
         self,
@@ -298,117 +283,86 @@ class CQCClient(BaseAPIClient):
         page: int = 1,
         per_page: int = 20,
     ) -> list[CQCProvider]:
-        """Search CQC registered providers.
+        """Search CQC registered providers with bounded concurrent detail enrichment."""
+        params: dict[str, Any] = {"page": page, "perPage": per_page}
+        if name:
+            params["q"] = name
+        if postcode:
+            params["postalCode"] = postcode.replace(" ", "").upper()
 
-        Args:
-            name: Provider name
-            postcode: Postcode to search
-            page: Page number
-            per_page: Results per page
+        data = as_dict(await self.get("/providers", params=params))
+        raw_items = [item for item in as_list(data.get("providers")) if isinstance(item, dict)]
+        semaphore = asyncio.Semaphore(self._DETAIL_CONCURRENCY)
 
-        Returns:
-            List of CQCProvider objects
-        """
-        try:
-            params = {
-                "page": page,
-                "perPage": per_page,
-            }
+        async def _enrich(item: dict[str, Any]) -> CQCProvider:
+            prov_id = item.get("providerId")
+            if isinstance(prov_id, str) and prov_id:
+                async with semaphore:
+                    try:
+                        detail = await self.get_provider(prov_id)
+                        if detail is not None:
+                            return detail
+                    except APIError:
+                        pass
+            return self._parse_provider(item)
 
-            if name:
-                params["q"] = name
-            if postcode:
-                params["postalCode"] = postcode.replace(" ", "").upper()
-
-            data = await self.get("/providers", params=params)
-
-            providers = []
-            for item in data.get("providers", []):
-                provider_detail = await self.get_provider(item.get("providerId"))
-                if provider_detail:
-                    providers.append(provider_detail)
-                else:
-                    providers.append(self._parse_provider(item))
-
-            return providers
-
-        except Exception as e:
-            import sys
-            print(f"[CQC] Provider search error: {str(e)[:100]}", file=sys.stderr)
+        if not raw_items:
             return []
+        return list(await asyncio.gather(*(_enrich(item) for item in raw_items)))
 
     async def get_provider(self, provider_id: str) -> Optional[CQCProvider]:
-        """Get detailed information about a specific provider.
+        """Get detailed information about a specific provider (single-flight cached)."""
+        encoded_id = quote(provider_id, safe="")
 
-        Args:
-            provider_id: The CQC provider ID
+        async def _load() -> Optional[CQCProvider]:
+            try:
+                data = as_dict(await self.get(f"/providers/{encoded_id}"))
+            except APIError as exc:
+                if exc.error_code == ErrorCode.NOT_FOUND:
+                    return None
+                raise
+            return self._parse_provider(data) if data else None
 
-        Returns:
-            CQCProvider or None
-        """
-        try:
-            data = await self.get(f"/providers/{provider_id}")
-            return self._parse_provider(data)
-        except Exception:
-            return None
+        return await self._provider_cache.get_or_load(provider_id, _load)
 
-    async def get_provider_locations(
-        self,
-        provider_id: str,
-    ) -> list[CQCLocation]:
-        """Get all locations for a provider.
-
-        Args:
-            provider_id: The CQC provider ID
-
-        Returns:
-            List of CQCLocation objects
-        """
-        try:
-            data = await self.get(f"/providers/{provider_id}")
-            location_ids = data.get("locationIds", [])
-
-            locations = []
-            for loc_id in location_ids[:20]:  # Limit to 20 to avoid rate limiting
-                location = await self.get_location(loc_id)
-                if location:
-                    locations.append(location)
-
-            return locations
-
-        except Exception as e:
-            import sys
-            print(f"[CQC] Provider locations error: {str(e)[:100]}", file=sys.stderr)
+    async def get_provider_locations(self, provider_id: str) -> list[CQCLocation]:
+        """Get up to 20 locations for a provider with bounded concurrency."""
+        encoded_id = quote(provider_id, safe="")
+        data = as_dict(await self.get(f"/providers/{encoded_id}"))
+        location_ids = [
+            str(loc_id) for loc_id in as_list(data.get("locationIds"))[:20] if loc_id
+        ]
+        if not location_ids:
             return []
+
+        semaphore = asyncio.Semaphore(self._DETAIL_CONCURRENCY)
+
+        async def _fetch(loc_id: str) -> Optional[CQCLocation]:
+            async with semaphore:
+                return await self.get_location(loc_id)
+
+        results = await asyncio.gather(*(_fetch(loc_id) for loc_id in location_ids))
+        return [loc for loc in results if loc is not None]
 
     async def search_care_homes(
         self,
         postcode: Optional[str] = None,
         min_rating: Optional[str] = None,
     ) -> list[CQCLocation]:
-        """Search for care homes.
-
-        Args:
-            postcode: Optional postcode filter
-            min_rating: Minimum acceptable rating
-
-        Returns:
-            List of care home locations
-        """
+        """Search for care homes with safe rating comparison."""
         locations = await self.search_locations(
             postcode=postcode,
             location_type="Social Care Org",
             per_page=50,
         )
-
-        # Filter by rating if specified
         if min_rating and min_rating in self.RATING_LEVELS:
             min_index = self.RATING_LEVELS.index(min_rating)
             locations = [
-                loc for loc in locations
-                if loc.overall_rating and self.RATING_LEVELS.index(loc.overall_rating) <= min_index
+                loc
+                for loc in locations
+                if loc.overall_rating in self.RATING_LEVELS
+                and self.RATING_LEVELS.index(loc.overall_rating) <= min_index
             ]
-
         return locations
 
     async def search_gp_surgeries(
@@ -416,15 +370,6 @@ class CQCClient(BaseAPIClient):
         postcode: Optional[str] = None,
         name: Optional[str] = None,
     ) -> list[CQCLocation]:
-        """Search for GP surgeries.
-
-        Args:
-            postcode: Optional postcode filter
-            name: Optional name filter
-
-        Returns:
-            List of GP surgery locations
-        """
         return await self.search_locations(
             name=name,
             postcode=postcode,
@@ -437,15 +382,6 @@ class CQCClient(BaseAPIClient):
         postcode: Optional[str] = None,
         location_type: Optional[str] = None,
     ) -> list[CQCLocation]:
-        """Get providers with Inadequate ratings.
-
-        Args:
-            postcode: Optional postcode filter
-            location_type: Optional type filter
-
-        Returns:
-            List of inadequate-rated locations
-        """
         return await self.search_locations(
             postcode=postcode,
             location_type=location_type,
@@ -453,34 +389,15 @@ class CQCClient(BaseAPIClient):
             per_page=100,
         )
 
-    async def get_rating_summary(
-        self,
-        postcode: str,
-    ) -> dict:
-        """Get a summary of CQC ratings for an area.
-
-        Args:
-            postcode: Postcode to analyze
-
-        Returns:
-            Dict with rating distribution
-        """
-        locations = await self.search_locations(
-            postcode=postcode,
-            per_page=100,
-        )
-
-        # Count by rating
+    async def get_rating_summary(self, postcode: str) -> dict[str, Any]:
+        locations = await self.search_locations(postcode=postcode, per_page=100)
         ratings: dict[str, int] = {}
         types: dict[str, int] = {}
-
         for loc in locations:
             rating = loc.overall_rating or "Not rated"
             ratings[rating] = ratings.get(rating, 0) + 1
-
             loc_type = loc.location_type or "Unknown"
             types[loc_type] = types.get(loc_type, 0) + 1
-
         return {
             "postcode": postcode,
             "total_locations": len(locations),

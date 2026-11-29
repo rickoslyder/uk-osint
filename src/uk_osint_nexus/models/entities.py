@@ -1,10 +1,15 @@
 """Core entity models for UK OSINT data."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
+
+
+def _utc_now() -> datetime:
+    """Return a timezone-aware UTC timestamp."""
+    return datetime.now(timezone.utc)
 
 
 class EntityType(str, Enum):
@@ -54,7 +59,7 @@ class Person(BaseModel):
     addresses: list[Address] = Field(default_factory=list)
     occupation: Optional[str] = None
     country_of_residence: Optional[str] = None
-    raw_data: dict = Field(default_factory=dict)
+    raw_data: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def display_name(self) -> str:
@@ -72,14 +77,14 @@ class Officer(BaseModel):
     role: str = Field(description="e.g., 'director', 'secretary'")
     appointed_on: Optional[date] = None
     resigned_on: Optional[date] = None
-    date_of_birth: Optional[dict] = None  # {month: int, year: int}
+    date_of_birth: Optional[dict[str, Any]] = None  # {month: int, year: int}
     nationality: Optional[str] = None
     country_of_residence: Optional[str] = None
     occupation: Optional[str] = None
     address: Optional[Address] = None
     company_number: Optional[str] = None
     company_name: Optional[str] = None
-    raw_data: dict = Field(default_factory=dict)
+    raw_data: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def is_active(self) -> bool:
@@ -99,16 +104,16 @@ class Company(BaseModel):
     registered_office_address: Optional[Address] = None
     sic_codes: list[str] = Field(default_factory=list)
     officers: list[Officer] = Field(default_factory=list)
-    previous_names: list[dict] = Field(default_factory=list)
+    previous_names: list[dict[str, Any]] = Field(default_factory=list)
     accounts_next_due: Optional[date] = None
     confirmation_statement_next_due: Optional[date] = None
     has_charges: bool = False
     has_insolvency_history: bool = False
-    raw_data: dict = Field(default_factory=dict)
+    raw_data: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def is_active(self) -> bool:
-        return self.company_status in ("active", "Active")
+        return (self.company_status or "").lower() == "active"
 
 
 class Vehicle(BaseModel):
@@ -131,8 +136,8 @@ class Vehicle(BaseModel):
     type_approval: Optional[str] = None
     wheelplan: Optional[str] = None
     revenue_weight: Optional[int] = None
-    mot_history: list[dict] = Field(default_factory=list)
-    raw_data: dict = Field(default_factory=dict)
+    mot_history: list[dict[str, Any]] = Field(default_factory=list)
+    raw_data: dict[str, Any] = Field(default_factory=dict)
 
 
 class LegalCase(BaseModel):
@@ -150,7 +155,7 @@ class LegalCase(BaseModel):
     subject_keywords: list[str] = Field(default_factory=list)
     summary: Optional[str] = None
     full_text_url: Optional[str] = None
-    raw_data: dict = Field(default_factory=dict)
+    raw_data: dict[str, Any] = Field(default_factory=dict)
 
 
 class Contract(BaseModel):
@@ -175,7 +180,7 @@ class Contract(BaseModel):
     region: Optional[str] = None
     notice_type: Optional[str] = None
     url: Optional[str] = None
-    raw_data: dict = Field(default_factory=dict)
+    raw_data: dict[str, Any] = Field(default_factory=dict)
 
 
 class SearchResult(BaseModel):
@@ -184,9 +189,9 @@ class SearchResult(BaseModel):
     entity_type: EntityType
     source: str
     confidence: float = Field(ge=0.0, le=1.0, default=1.0)
-    entity: Person | Company | Vehicle | LegalCase | Contract
+    entity: Person | Officer | Company | Vehicle | LegalCase | Contract
     matched_query: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=_utc_now)
 
     def __str__(self) -> str:
         return f"[{self.source}] {self.entity_type.value}: {self.entity}"
